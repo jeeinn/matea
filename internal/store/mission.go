@@ -146,6 +146,19 @@ func (db *DB) UpdateMissionStatus(id int64, status, currentNodeKey string) error
 	return nil
 }
 
+// UpdateMissionSnapshot 固化 Mission 启动瞬间的 Team 模板与仓库绑定快照，防止后续修改模板影响在途任务。
+func (db *DB) UpdateMissionSnapshot(id, teamID int64, snapshot string) error {
+	if snapshot == "" {
+		snapshot = "{}"
+	}
+	_, err := db.Exec(`UPDATE missions SET team_id = ?, team_snapshot = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		teamID, snapshot, id)
+	if err != nil {
+		return fmt.Errorf("update mission snapshot: %w", err)
+	}
+	return nil
+}
+
 const missionDocColumns = `id, mission_id, doc_key, doc_type, title, content_md, artifact_path, artifact_mime, version, is_active, author_type, author_id, node_run_id, created_at`
 
 func scanMissionDoc(scan func(dest ...any) error) (*MissionDocument, error) {

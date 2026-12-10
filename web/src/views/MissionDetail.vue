@@ -9,6 +9,8 @@
             <h2 class="mission-h2">#{{ mission.id }} {{ mission.title }}</h2>
             <el-tag :type="statusType(mission.status)" effect="dark">{{ statusLabel(mission.status) }}</el-tag>
             <el-tag v-if="mission.current_node_key" effect="plain">阶段：{{ mission.current_node_key }}</el-tag>
+            <el-tag v-if="teamSnapshot?.team_name" type="success" effect="plain">Team：{{ teamSnapshot.team_name }}</el-tag>
+            <el-tag v-else-if="mission.team_id > 0" type="success" effect="plain">Team #{{ mission.team_id }}</el-tag>
           </div>
           <div class="meta-row">
             <span>所属项目：<strong>{{ project?.name || `#${mission.project_id}` }}</strong></span>
@@ -23,17 +25,103 @@
         </div>
         <div class="actions-row">
           <el-button size="small" @click="loadDetail">刷新</el-button>
-          <el-button size="small" type="primary" @click="showAnalyzeDialog = true">发起跨仓分析</el-button>
+          <el-button
+            v-if="mission.team_id > 0 && mission.status === 'draft'"
+            size="small"
+            type="primary"
+            :loading="starting"
+            @click="startTeamPipeline"
+          >
+            启动研发流
+          </el-button>
+          <el-button size="small" :type="mission.team_id > 0 ? 'default' : 'primary'" @click="showAnalyzeDialog = true">
+            发起跨仓分析
+          </el-button>
           <el-button
             v-if="mission.status === 'waiting_approval'"
             size="small"
             type="success"
+            :loading="approving"
             @click="approveMission"
           >
-            审批通过并完成
+            {{ hasPipeline ? '放行审批节点' : '审批通过并完成' }}
+          </el-button>
+          <el-button size="small" type="warning" plain @click="openDispatchWorkItems">派发分仓研发</el-button>
+          <el-button size="small" type="success" plain :loading="consolidating" @click="triggerConsolidation">
+            触发记忆整理
           </el-button>
         </div>
       </div>
+    </el-card>
+
+    <!-- 研发流节点时间线 -->
+    <el-card class="mb-16">
+      <template #header>
+        <div class="card-header">
+          <span>研发流节点时间线（Node Runs）</span>
+          <span class="text-muted">共 {{ nodeRuns.length }} 个节点执行记录</span>
+        </div>
+      </template>
+      <el-empty v-if="nodeRuns.length === 0" :image-size="56" description="尚未启动研发流节点（绑定 Team 并点击「启动研发流」自动生成时间线）" />
+      <el-timeline v-else class="node-timeline">
+        <el-timeline-item
+          v-for="nr in nodeRuns"
+          :key="nr.id"
+          :type="nodeRunTimelineType(nr.status)"
+          :timestamp="formatDate(nr.finished_at || nr.started_at)"
+        >
+          <div class="node-run-row">
+            <div class="node-run-title">
+              <strong>{{ nr.node_key }}</strong>
+              <el-tag size="small" effect="plain">{{ nodeTypeLabel(nr.node_type) }}</el-tag>
+              <el-tag size="small" :type="nodeRunTagType(nr.status)">{{ nodeRunStatusLabel(nr.status) }}</el-tag>
+            </div>
+            <div v-if="nr.summary" class="node-run-summary">{{ nr.summary }}</div>
+            <el-alert v-if="nr.error" :title="nr.error" type="error" :closable="false" class="mt-8" />
+          </div>
+        </el-timeline-item>
+      </el-timeline>
+    </el-card>
+
+    <!-- 分仓交付面板 -->
+    <el-card class="mb-16">
+      <template #header>
+        <div class="card-header">
+          <span>分仓交付面板（Work Items）</span>
+          <div class="actions-row">
+            <span class="text-muted">共 {{ workItems.length }} 个子仓交付</span>
+            <el-button size="small" type="primary" plain @click="openDispatchWorkItems">派发分仓研发</el-button>
+          </div>
+        </div>
+      </template>
+      <el-empty v-if="workItems.length === 0" :image-size="56" description="暂无分仓交付项，审批放行契约门禁或点击「派发分仓研发」生成各仓 PR 任务" />
+      <el-table v-else :data="workItems" size="small" style="width: 100%">
+        <el-table-column prop="repo" label="目标仓库" width="190">
+          <template #default="{ row }">
+            <code>{{ row.repo }}</code>
+          </template>
+        </el-table-column>
+        <el-table-column prop="intent" label="交付意图" min-width="220" />
+        <el-table-column label="执行 Agent" width="140">
+          <template #default="{ row }">
+            <span>{{ agentNameById(row.agent_id) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="status" label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="workItemStatusType(row.status)">{{ workItemStatusLabel(row.status) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="PR / Task" width="170">
+          <template #default="{ row }">
+            <a v-if="row.pr_url && row.pr_number > 0" :href="row.pr_url" target="_blank" rel="noopener noreferrer" class="pr-link">
+              PR #{{ row.pr_number }}
+            </a>
+            <el-tag v-else-if="row.pr_number > 0" size="small" type="success">PR #{{ row.pr_number }}</el-tag>
+            <span v-else class="text-muted">Task #{{ row.task_id || '-' }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
     </el-card>
 
     <el-row :gutter="16">
@@ -72,35 +160,57 @@
         </el-card>
       </el-col>
 
-      <!-- 右侧：执行任务记录 -->
+      <!-- 右侧：执行任务记录 & 记忆整理批次 -->
       <el-col :span="9">
-        <el-card>
+        <el-card class="mb-16">
           <template #header>
             <div class="card-header">
               <span>执行任务记录</span>
               <span class="text-muted">共 {{ tasks.length }} 条</span>
             </div>
           </template>
-          <el-empty v-if="tasks.length === 0" description="尚未触发 Agent 执行" />
+          <el-empty v-if="tasks.length === 0" :image-size="48" description="尚未触发 Agent 执行" />
           <div v-else class="task-list">
             <el-card v-for="t in tasks" :key="t.id" shadow="never" class="task-card">
               <div class="task-head">
                 <strong>Task #{{ t.id }} ({{ t.task_type }})</strong>
                 <el-tag size="small" :type="taskStatusType(t.status)">{{ t.status }}</el-tag>
               </div>
-              <div class="task-sub">写回通道：<code>{{ t.output_sink || 'vcs' }}</code></div>
+              <div class="task-sub">
+                写回通道：<code>{{ t.output_sink || 'vcs' }}</code>
+                <span v-if="t.repo"> · <code>{{ t.repo }}</code></span>
+              </div>
               <el-alert v-if="t.error" :title="t.error" type="error" :closable="false" class="mt-8" />
             </el-card>
+          </div>
+        </el-card>
+
+        <el-card>
+          <template #header>
+            <div class="card-header">
+              <span>记忆整理提案（Consolidator）</span>
+              <el-button size="small" link type="primary" @click="router.push('/projects')">去项目审核 →</el-button>
+            </div>
+          </template>
+          <el-empty v-if="consolidations.length === 0" :image-size="48" description="暂无提案，Mission 完成时将自动触发，也可点击「触发记忆整理」" />
+          <div v-else class="task-list">
+            <div v-for="c in consolidations" :key="c.id" class="consolidation-mini">
+              <div class="task-head">
+                <strong>批次 #{{ c.id }}</strong>
+                <el-tag size="small" :type="consolidationTagType(c.status)">{{ c.status }}</el-tag>
+              </div>
+              <div class="task-sub">{{ parseProposalCount(c.proposals) }} 条共享记忆提案</div>
+            </div>
           </div>
         </el-card>
       </el-col>
     </el-row>
 
     <!-- 发起跨仓分析弹窗 -->
-    <el-dialog v-model="showAnalyzeDialog" title="发起跨仓只读分析" width="520px">
+    <el-dialog v-model="showAnalyzeDialog" title="发起跨仓只读分析 / 启动流程" width="520px">
       <el-form :model="analyzeForm" label-width="100px">
-        <el-form-item label="选择 Agent" required>
-          <el-select v-model="analyzeForm.agent_id" placeholder="选择负责分析的 Agent" style="width: 100%">
+        <el-form-item label="选择 Agent" :required="mission.team_id === 0">
+          <el-select v-model="analyzeForm.agent_id" clearable placeholder="选择负责分析的 Agent（Team 模式可留空）" style="width: 100%">
             <el-option v-for="a in agents" :key="a.id" :label="`${a.name} (${a.role} / ${a.model})`" :value="a.id" />
           </el-select>
         </el-form-item>
@@ -110,7 +220,42 @@
       </el-form>
       <template #footer>
         <el-button @click="showAnalyzeDialog = false">取消</el-button>
-        <el-button type="primary" :loading="starting" @click="submitStartAnalyze">启动分析</el-button>
+        <el-button type="primary" :loading="starting" @click="submitStartAnalyze">启动执行</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 派发分仓研发弹窗 -->
+    <el-dialog v-model="showDispatchDialog" title="派发分仓并行开发任务（提 PR）" width="700px">
+      <div class="mb-12">
+        <el-button size="small" @click="addWorkItemDraft">+ 添加子仓任务</el-button>
+      </div>
+      <el-table :data="dispatchDrafts" size="small" style="width: 100%">
+        <el-table-column label="目标仓库 (owner/repo)" width="200">
+          <template #default="{ row }">
+            <el-input v-model="row.repo" size="small" placeholder="acme/be-api" />
+          </template>
+        </el-table-column>
+        <el-table-column label="执行 Agent" width="170">
+          <template #default="{ row }">
+            <el-select v-model="row.agent_id" size="small" placeholder="自动匹配">
+              <el-option v-for="a in agents" :key="a.id" :label="`${a.name} (${a.role})`" :value="a.id" />
+            </el-select>
+          </template>
+        </el-table-column>
+        <el-table-column label="目标意图">
+          <template #default="{ row }">
+            <el-input v-model="row.intent" size="small" placeholder="描述本仓需实现的功能变更" />
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="60">
+          <template #default="{ $index }">
+            <el-button size="small" link type="danger" @click="dispatchDrafts.splice($index, 1)">删</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="showDispatchDialog = false">取消</el-button>
+        <el-button type="primary" :loading="dispatching" @click="submitDispatchWorkItems">确认派发</el-button>
       </template>
     </el-dialog>
 
@@ -155,7 +300,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
@@ -168,18 +313,39 @@ const project = ref(null)
 const repos = ref([])
 const documents = ref([])
 const tasks = ref([])
+const nodeRuns = ref([])
+const workItems = ref([])
+const consolidations = ref([])
 const agents = ref([])
 const activeDocKey = ref('')
 
 const showAnalyzeDialog = ref(false)
 const starting = ref(false)
+const approving = ref(false)
+const consolidating = ref(false)
 const analyzeForm = ref({ agent_id: null, extra_prompt: '' })
+
+const showDispatchDialog = ref(false)
+const dispatching = ref(false)
+const dispatchDrafts = ref([])
 
 const showDocDialog = ref(false)
 const docForm = ref({ doc_key: 'prd', doc_type: 'prd', title: '', content_md: '' })
 const showVerDialog = ref(false)
 const verDocKey = ref('')
 const docVersions = ref([])
+
+const teamSnapshot = computed(() => {
+  try {
+    const raw = mission.value?.team_snapshot
+    if (!raw || raw === '{}') return null
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+})
+
+const hasPipeline = computed(() => !!(teamSnapshot.value?.nodes?.length > 0))
 
 const statusMap = {
   draft: { label: '草稿', type: 'info' },
@@ -193,6 +359,29 @@ const statusMap = {
 const statusLabel = (s) => statusMap[s]?.label || s
 const statusType = (s) => statusMap[s]?.type || 'info'
 const taskStatusType = (s) => ({ pending: 'warning', running: 'primary', success: 'success', partial: 'warning', failed: 'danger' }[s] || 'info')
+const nodeTypeLabel = (t) => ({ single_agent: '单 Agent', human_gate: '人工门禁', parallel_work_items: '分仓并行开发' }[t] || t)
+const nodeRunStatusLabel = (s) => ({ pending: '待执行', running: '运行中', waiting_approval: '待审批', succeeded: '已完成', failed: '失败', rejected: '已打回' }[s] || s)
+const nodeRunTagType = (s) => ({ pending: 'info', running: 'primary', waiting_approval: 'warning', succeeded: 'success', failed: 'danger', rejected: 'danger' }[s] || 'info')
+const nodeRunTimelineType = (s) => ({ running: 'primary', waiting_approval: 'warning', succeeded: 'success', failed: 'danger', rejected: 'danger' }[s] || 'info')
+const workItemStatusLabel = (s) => ({ pending: '待派发', running: '开发中', pr_opened: '已提 PR', merged: '已合并', failed: '失败' }[s] || s)
+const workItemStatusType = (s) => ({ pending: 'info', running: 'primary', pr_opened: 'success', merged: 'success', failed: 'danger' }[s] || 'info')
+const consolidationTagType = (s) => ({ pending_review: 'warning', applied: 'success', rejected: 'info', failed: 'danger' }[s] || 'info')
+
+const formatDate = (d) => (d ? new Date(d).toLocaleString('zh-CN') : '')
+
+const agentNameById = (id) => {
+  const found = agents.value.find(a => a.id === id)
+  return found ? found.name : `Agent #${id}`
+}
+
+const parseProposalCount = (raw) => {
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw || '[]') : (raw || [])
+    return Array.isArray(arr) ? arr.length : 0
+  } catch {
+    return 0
+  }
+}
 
 const loadDetail = async () => {
   try {
@@ -202,6 +391,9 @@ const loadDetail = async () => {
     repos.value = res.repos || []
     documents.value = res.documents || []
     tasks.value = res.tasks || []
+    nodeRuns.value = res.node_runs || []
+    workItems.value = res.work_items || []
+    consolidations.value = res.consolidations || []
     if (!activeDocKey.value && documents.value.length > 0) {
       activeDocKey.value = documents.value[0].doc_key
     }
@@ -210,15 +402,31 @@ const loadDetail = async () => {
   }
 }
 
+const startTeamPipeline = async () => {
+  starting.value = true
+  try {
+    await api.post(`/missions/${mission.value.id}/start`, {})
+    ElMessage.success('研发流已启动并固化 Team 快照')
+    await loadDetail()
+  } catch (e) {
+    ElMessage.error(e.message || '启动研发流失败')
+  } finally {
+    starting.value = false
+  }
+}
+
 const submitStartAnalyze = async () => {
-  if (!analyzeForm.value.agent_id) {
+  if (!mission.value.team_id && !analyzeForm.value.agent_id) {
     ElMessage.warning('请选择负责分析的 Agent')
     return
   }
   starting.value = true
   try {
-    await api.post(`/missions/${mission.value.id}/start`, analyzeForm.value)
-    ElMessage.success('跨仓分析任务已入队执行，请稍后刷新查看产出文档')
+    await api.post(`/missions/${mission.value.id}/start`, {
+      agent_id: analyzeForm.value.agent_id || 0,
+      extra_prompt: analyzeForm.value.extra_prompt
+    })
+    ElMessage.success('任务已入队执行，请稍后刷新查看进展')
     showAnalyzeDialog.value = false
     await loadDetail()
   } catch (e) {
@@ -229,12 +437,67 @@ const submitStartAnalyze = async () => {
 }
 
 const approveMission = async () => {
+  approving.value = true
   try {
-    await api.post(`/missions/${mission.value.id}/approve`, { status: 'completed', current_node_key: 'done' })
-    ElMessage.success('已审批通过并标记完成')
+    await api.post(`/missions/${mission.value.id}/approve`, {})
+    ElMessage.success(hasPipeline.value ? '审批已放行，研发流已自动推进至下一节点' : '已审批通过并标记完成')
     await loadDetail()
   } catch (e) {
     ElMessage.error(e.message || '审批失败')
+  } finally {
+    approving.value = false
+  }
+}
+
+const openDispatchWorkItems = () => {
+  const defaultCoder = agents.value.find(a => a.role === 'coder')?.id || agents.value[0]?.id || null
+  if (repos.value.length > 0) {
+    dispatchDrafts.value = repos.value.map(r => ({
+      repo: r.repo_full_name,
+      vcs_provider_id: r.vcs_provider_id || 0,
+      agent_id: defaultCoder,
+      intent: `实现 Mission #${mission.value.id}（${mission.value.title}）在 ${r.repo_full_name} 的改动`
+    }))
+  } else {
+    dispatchDrafts.value = [{ repo: '', vcs_provider_id: 0, agent_id: defaultCoder, intent: '' }]
+  }
+  showDispatchDialog.value = true
+}
+
+const addWorkItemDraft = () => {
+  const defaultCoder = agents.value.find(a => a.role === 'coder')?.id || agents.value[0]?.id || null
+  dispatchDrafts.value.push({ repo: '', vcs_provider_id: 0, agent_id: defaultCoder, intent: '' })
+}
+
+const submitDispatchWorkItems = async () => {
+  const valid = dispatchDrafts.value.filter(d => d.repo && d.repo.trim())
+  if (valid.length === 0) {
+    ElMessage.warning('请至少填写一个目标仓库')
+    return
+  }
+  dispatching.value = true
+  try {
+    await api.post(`/missions/${mission.value.id}/work-items/dispatch`, { work_items: valid })
+    ElMessage.success(`已派发 ${valid.length} 个分仓研发任务`)
+    showDispatchDialog.value = false
+    await loadDetail()
+  } catch (e) {
+    ElMessage.error(e.message || '派发失败')
+  } finally {
+    dispatching.value = false
+  }
+}
+
+const triggerConsolidation = async () => {
+  consolidating.value = true
+  try {
+    await api.post(`/missions/${mission.value.id}/consolidate`, {})
+    ElMessage.success('已生成项目记忆整理提案，可在项目管理的「待审记忆变更」中审核入库')
+    await loadDetail()
+  } catch (e) {
+    ElMessage.error(e.message || '触发记忆整理失败')
+  } finally {
+    consolidating.value = false
   }
 }
 
@@ -284,6 +547,7 @@ onMounted(async () => {
 
 <style scoped>
 .mb-16 { margin-bottom: 16px; }
+.mb-12 { margin-bottom: 12px; }
 .mt-8 { margin-top: 8px; }
 .mr-4 { margin-right: 4px; }
 .detail-head {
@@ -314,12 +578,37 @@ onMounted(async () => {
 }
 .actions-row {
   display: flex;
+  align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 .card-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+}
+.node-timeline {
+  padding-left: 6px;
+}
+.node-run-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.node-run-summary {
+  margin-top: 4px;
+  font-size: 13px;
+  color: #606266;
+}
+.pr-link {
+  color: #409eff;
+  text-decoration: none;
+  font-weight: 600;
+}
+.pr-link:hover {
+  text-decoration: underline;
 }
 .doc-toolbar {
   display: flex;
@@ -357,6 +646,12 @@ onMounted(async () => {
   margin-top: 6px;
   font-size: 12px;
   color: #909399;
+}
+.consolidation-mini {
+  padding: 8px 10px;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+  background: #fafafa;
 }
 .text-muted {
   color: #909399;

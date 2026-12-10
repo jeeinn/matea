@@ -1,18 +1,26 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/jeeinn/matea/internal/dispatcher"
 	"github.com/jeeinn/matea/internal/store"
 )
 
-// MissionController 定义工作台触发跨仓 Mission 执行所需的窄接口，由 dispatcher.Dispatcher 实现。
+// MissionController 定义工作台触发跨仓 Mission 执行、研发流推进与记忆整理所需的窄接口，由 dispatcher.Dispatcher 实现。
 type MissionController interface {
 	EnqueueMissionAnalyze(missionID, agentID int64, extraPrompt string) (*store.Task, error)
+	StartMission(missionID, overrideAgentID int64, extraPrompt string) (*store.Mission, *store.Task, error)
+	ApproveMissionNode(missionID int64, workItems []dispatcher.WorkItemSpec) (*store.Mission, []*store.MissionWorkItem, error)
+	DispatchMissionWorkItems(missionID int64, workItems []dispatcher.WorkItemSpec) ([]*store.MissionWorkItem, error)
+	ConsolidateMissionMemories(ctx context.Context, missionID int64) (*store.MemoryConsolidationRun, error)
+	ApproveMemoryConsolidation(runID, reviewerID int64) (*store.MemoryConsolidationRun, error)
+	RejectMemoryConsolidation(runID, reviewerID int64) (*store.MemoryConsolidationRun, error)
 }
 
 // --- VCS Providers ---
@@ -390,10 +398,12 @@ func (h *Handler) updateProjectMemoryStatus(w http.ResponseWriter, r *http.Reque
 
 type missionCardView struct {
 	*store.Mission
-	ProjectName string `json:"project_name"`
-	ProjectKind string `json:"project_kind"`
-	RepoCount   int    `json:"repo_count"`
-	DocCount    int    `json:"doc_count"`
+	ProjectName   string `json:"project_name"`
+	ProjectKind   string `json:"project_kind"`
+	TeamName      string `json:"team_name,omitempty"`
+	RepoCount     int    `json:"repo_count"`
+	DocCount      int    `json:"doc_count"`
+	WorkItemCount int    `json:"work_item_count"`
 }
 
 func (h *Handler) listMissions(w http.ResponseWriter, r *http.Request) {
@@ -411,6 +421,7 @@ func (h *Handler) listMissions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	projCache := make(map[int64]*store.Project)
+	teamCache := make(map[int64]*store.Team)
 	repoCountCache := make(map[int64]int)
 	cards := make([]missionCardView, 0, len(missions))
 	for _, m := range missions {
@@ -423,14 +434,26 @@ func (h *Handler) listMissions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		docs, _ := h.db.ListActiveMissionDocuments(m.ID)
+		workItems, _ := h.db.ListMissionWorkItems(m.ID)
 		card := missionCardView{
-			Mission:   m,
-			RepoCount: repoCountCache[m.ProjectID],
-			DocCount:  len(docs),
+			Mission:       m,
+			RepoCount:     repoCountCache[m.ProjectID],
+			DocCount:      len(docs),
+			WorkItemCount: len(workItems),
 		}
 		if proj != nil {
 			card.ProjectName = proj.Name
 			card.ProjectKind = proj.Kind
+		}
+		if m.TeamID > 0 {
+			team, ok := teamCache[m.TeamID]
+			if !ok {
+				team, _ = h.db.GetTeam(m.TeamID)
+				teamCache[m.TeamID] = team
+			}
+			if team != nil {
+				card.TeamName = team.Name
+			}
 		}
 		cards = append(cards, card)
 	}
@@ -495,6 +518,9 @@ func (h *Handler) getMission(w http.ResponseWriter, r *http.Request) {
 	repos, _ := h.db.ListProjectRepos(m.ProjectID)
 	docs, _ := h.db.ListActiveMissionDocuments(m.ID)
 	tasks, _ := h.db.ListTasksByMissionID(m.ID)
+	nodeRuns, _ := h.db.ListMissionNodeRuns(m.ID)
+	workItems, _ := h.db.ListMissionWorkItems(m.ID)
+	consolidations, _ := h.db.ListMemoryConsolidationRunsByMission(m.ID)
 	if repos == nil {
 		repos = []store.ProjectRepo{}
 	}
@@ -504,12 +530,24 @@ func (h *Handler) getMission(w http.ResponseWriter, r *http.Request) {
 	if tasks == nil {
 		tasks = []*store.Task{}
 	}
+	if nodeRuns == nil {
+		nodeRuns = []*store.MissionNodeRun{}
+	}
+	if workItems == nil {
+		workItems = []*store.MissionWorkItem{}
+	}
+	if consolidations == nil {
+		consolidations = []*store.MemoryConsolidationRun{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mission":   m,
-		"project":   proj,
-		"repos":     repos,
-		"documents": docs,
-		"tasks":     tasks,
+		"mission":        m,
+		"project":        proj,
+		"repos":          repos,
+		"documents":      docs,
+		"tasks":          tasks,
+		"node_runs":      nodeRuns,
+		"work_items":     workItems,
+		"consolidations": consolidations,
 	})
 }
 
@@ -527,22 +565,22 @@ func (h *Handler) startMission(w http.ResponseWriter, r *http.Request) {
 		AgentID     int64  `json:"agent_id"`
 		ExtraPrompt string `json:"extra_prompt"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
-		return
-	}
-	if req.AgentID <= 0 {
-		writeError(w, http.StatusBadRequest, "agent_id is required")
-		return
-	}
-	task, err := h.missionCtrl.EnqueueMissionAnalyze(id, req.AgentID, req.ExtraPrompt)
+	// Team Pipeline 模式允许空 body 启动（节点已内置 Agent / Role），自由模式若无 agent_id 则由 StartMission 报错。
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	mission, task, err := h.missionCtrl.StartMission(id, req.AgentID, req.ExtraPrompt)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	status := store.MissionStatusRunning
+	if mission != nil && mission.Status != "" {
+		status = mission.Status
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"status": "running",
-		"task":   task,
+		"status":  status,
+		"mission": mission,
+		"task":    task,
 	})
 }
 
@@ -553,19 +591,50 @@ func (h *Handler) approveMission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Status  string `json:"status"`
-		NodeKey string `json:"current_node_key"`
+		Status    string                    `json:"status"`
+		NodeKey   string                    `json:"current_node_key"`
+		WorkItems []dispatcher.WorkItemSpec `json:"work_items"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	nextStatus := strings.TrimSpace(req.Status)
-	if nextStatus == "" {
-		nextStatus = store.MissionStatusCompleted
+
+	// 若调用方显式指定取消/阻塞等非审批放行状态，直接更新 Mission 状态
+	explicitStatus := strings.TrimSpace(req.Status)
+	if explicitStatus != "" && explicitStatus != store.MissionStatusCompleted {
+		if err := h.db.UpdateMissionStatus(id, explicitStatus, strings.TrimSpace(req.NodeKey)); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		m, err := h.db.GetMission(id)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, m)
+		return
 	}
+
+	if h.missionCtrl != nil {
+		m, workItems, err := h.missionCtrl.ApproveMissionNode(id, req.WorkItems)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if workItems == nil {
+			workItems = []*store.MissionWorkItem{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mission":    m,
+			"status":     m.Status,
+			"work_items": workItems,
+		})
+		return
+	}
+
 	nextNode := strings.TrimSpace(req.NodeKey)
 	if nextNode == "" {
 		nextNode = "done"
 	}
-	if err := h.db.UpdateMissionStatus(id, nextStatus, nextNode); err != nil {
+	if err := h.db.UpdateMissionStatus(id, store.MissionStatusCompleted, nextNode); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

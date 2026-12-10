@@ -42,6 +42,24 @@ func (s *MissionDocSink) WriteResult(task *store.Task) error {
 		docKey = task.TaskType
 		title = fmt.Sprintf("任务产出（%s）", task.TaskType)
 	}
+	// P1 Pipeline 节点：按固化快照中的 output_doc / 节点名称写回文档
+	if task.NodeRunID > 0 {
+		if nr, err := s.db.GetMissionNodeRun(task.NodeRunID); err == nil && nr != nil {
+			if m, mErr := s.db.GetMission(task.MissionID); mErr == nil && m != nil {
+				if snap, sErr := parseTeamSnapshot(m.TeamSnapshot); sErr == nil && snap != nil {
+					if idx := findNodeIndex(snap.Nodes, nr.NodeKey); idx >= 0 {
+						node := snap.Nodes[idx]
+						if strings.TrimSpace(node.OutputDoc) != "" {
+							docKey = strings.TrimSpace(node.OutputDoc)
+						}
+						if strings.TrimSpace(node.Name) != "" {
+							title = strings.TrimSpace(node.Name)
+						}
+					}
+				}
+			}
+		}
+	}
 
 	doc := &store.MissionDocument{
 		MissionID:  task.MissionID,
@@ -56,9 +74,12 @@ func (s *MissionDocSink) WriteResult(task *store.Task) error {
 	if err := s.db.SaveMissionDocument(doc); err != nil {
 		return fmt.Errorf("save mission document: %w", err)
 	}
-	// 分析结论落库后，将 Mission 推入待人类在 Dash 审阅确认状态。
-	if err := s.db.UpdateMissionStatus(task.MissionID, store.MissionStatusWaitingApproval, "review_brief"); err != nil {
-		return fmt.Errorf("advance mission status: %w", err)
+	// P0 自由模式（NodeRunID == 0）：直接推入待人类审阅状态；
+	// P1 Pipeline 模式（NodeRunID > 0）：由 Executor onComplete → Dispatcher 推进至下一个流程节点。
+	if task.NodeRunID == 0 {
+		if err := s.db.UpdateMissionStatus(task.MissionID, store.MissionStatusWaitingApproval, "review_brief"); err != nil {
+			return fmt.Errorf("advance mission status: %w", err)
+		}
 	}
 	return nil
 }

@@ -109,11 +109,12 @@
             <h3 class="mission-title">{{ m.title }}</h3>
             <div class="mission-meta">
               <el-tag size="small" type="info">{{ m.project_name || `Project #${m.project_id}` }}</el-tag>
+              <el-tag v-if="m.team_name" size="small" type="success" effect="plain">Team: {{ m.team_name }}</el-tag>
               <el-tag v-if="m.current_node_key" size="small" effect="plain">阶段: {{ m.current_node_key }}</el-tag>
               <el-tag v-if="m.difficulty" size="small" type="warning" effect="plain">难度 {{ m.difficulty }}</el-tag>
             </div>
             <div class="mission-footer">
-              <span>{{ m.repo_count || 0 }} 个仓库 · {{ m.doc_count || 0 }} 份文档</span>
+              <span>{{ m.repo_count || 0 }} 仓 · {{ m.doc_count || 0 }} 文档<span v-if="m.work_item_count"> · {{ m.work_item_count }} 分仓项</span></span>
               <span class="mission-time">{{ formatDate(m.updated_at) }}</span>
             </div>
           </el-card>
@@ -166,9 +167,22 @@
           <el-input v-model="newMission.title" placeholder="例如：用户中心 OIDC 登录改版（前后端联调）" />
         </el-form-item>
         <el-form-item label="所属 Project" required>
-          <el-select v-model="newMission.project_id" placeholder="选择项目（可先在项目管理中创建）" style="width: 100%">
+          <el-select v-model="newMission.project_id" placeholder="选择项目（可先在项目管理中创建）" style="width: 100%" @change="loadTeamsForProject">
             <el-option v-for="p in projects" :key="p.id" :label="`${p.name} (${p.repos?.length || 0} 仓)`" :value="p.id" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="关联 Team">
+          <el-select v-model="newMission.team_id" clearable placeholder="自由模式（不绑定 Team）" style="width: 100%">
+            <el-option
+              v-for="pt in projectTeams"
+              :key="pt.team_id"
+              :label="`${pt.team?.name || `Team #${pt.team_id}`}${pt.is_default ? '（默认）' : ''}`"
+              :value="pt.team_id"
+            />
+          </el-select>
+          <div class="form-hint" v-if="projectTeams.length === 0">
+            该项目尚未绑定 Team（可留空走 P0 自由模式，或前往项目管理绑定研发流）
+          </div>
         </el-form-item>
         <el-form-item label="预估难度">
           <el-radio-group v-model="newMission.difficulty">
@@ -218,9 +232,11 @@ const filterProjectId = ref(null)
 const filterStatus = ref('')
 const showCreateDialog = ref(false)
 const creating = ref(false)
+const projectTeams = ref([])
 const newMission = ref({
   title: '',
   project_id: null,
+  team_id: null,
   difficulty: '',
   prd_content: ''
 })
@@ -273,19 +289,38 @@ const loadMissions = async () => {
   }
 }
 
-const openCreateMission = () => {
+const loadTeamsForProject = async (projectId) => {
+  projectTeams.value = []
+  newMission.value.team_id = null
+  if (!projectId) return
+  try {
+    const list = (await api.get(`/projects/${projectId}/teams`)) || []
+    projectTeams.value = list
+    const def = list.find(item => item.is_default)
+    if (def) {
+      newMission.value.team_id = def.team_id
+    }
+  } catch {
+    projectTeams.value = []
+  }
+}
+
+const openCreateMission = async () => {
   if (projects.value.length === 0) {
     ElMessage.warning('请先在「项目管理」中创建一个 Project')
     router.push('/projects')
     return
   }
+  const firstProjId = projects.value[0]?.id || null
   newMission.value = {
     title: '',
-    project_id: projects.value[0]?.id || null,
+    project_id: firstProjId,
+    team_id: null,
     difficulty: '',
     prd_content: ''
   }
   showCreateDialog.value = true
+  await loadTeamsForProject(firstProjId)
 }
 
 const submitCreateMission = async () => {
@@ -295,7 +330,11 @@ const submitCreateMission = async () => {
   }
   creating.value = true
   try {
-    const created = await api.post('/missions', newMission.value)
+    const payload = {
+      ...newMission.value,
+      team_id: newMission.value.team_id ? Number(newMission.value.team_id) : 0
+    }
+    const created = await api.post('/missions', payload)
     ElMessage.success('Mission 已创建')
     showCreateDialog.value = false
     router.push(`/missions/${created.id}`)
@@ -427,5 +466,11 @@ onMounted(async () => {
 }
 .disk-warning {
   margin-bottom: 16px;
+}
+.form-hint {
+  font-size: 12px;
+  color: #909399;
+  line-height: 1.4;
+  margin-top: 4px;
 }
 </style>

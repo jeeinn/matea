@@ -365,6 +365,75 @@ func (db *DB) migrate() error {
 			INSERT INTO project_memories_fts(rowid, title, summary, content_md, tags, search_tokens)
 			VALUES (new.id, new.title, new.summary, new.content_md, new.tags, new.search_tokens);
 		END`,
+		// Workbench P1: Team 模板、Project<->Team 多对多绑定、节点执行记录、分仓 WorkItem、异步记忆整理提案
+		`CREATE TABLE IF NOT EXISTS teams (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			name          TEXT NOT NULL UNIQUE,
+			category      TEXT NOT NULL DEFAULT 'rd_pipeline',
+			mode          TEXT NOT NULL DEFAULT 'workflow',
+			description   TEXT DEFAULT '',
+			workflow_spec TEXT NOT NULL DEFAULT '{}',
+			created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS project_teams (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			project_id      INTEGER NOT NULL,
+			team_id         INTEGER NOT NULL,
+			is_default      INTEGER NOT NULL DEFAULT 0,
+			repo_bindings   TEXT NOT NULL DEFAULT '{}',
+			policy_override TEXT NOT NULL DEFAULT '{}',
+			created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(project_id, team_id),
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+			FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_project_teams_project ON project_teams(project_id)`,
+		`CREATE TABLE IF NOT EXISTS mission_node_runs (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			mission_id    INTEGER NOT NULL,
+			node_key      TEXT NOT NULL,
+			node_type     TEXT NOT NULL,
+			status        TEXT NOT NULL DEFAULT 'pending',
+			staffing_plan TEXT NOT NULL DEFAULT '{}',
+			summary       TEXT DEFAULT '',
+			error         TEXT DEFAULT '',
+			started_at    DATETIME,
+			finished_at   DATETIME,
+			FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_mission_node_runs_mission ON mission_node_runs(mission_id, id)`,
+		`CREATE TABLE IF NOT EXISTS mission_work_items (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			mission_id      INTEGER NOT NULL,
+			node_run_id     INTEGER NOT NULL,
+			vcs_provider_id INTEGER NOT NULL DEFAULT 0,
+			repo            TEXT NOT NULL,
+			intent          TEXT NOT NULL,
+			agent_id        INTEGER NOT NULL,
+			task_id         INTEGER DEFAULT 0,
+			branch          TEXT DEFAULT '',
+			pr_number       INTEGER DEFAULT 0,
+			pr_url          TEXT DEFAULT '',
+			status          TEXT NOT NULL DEFAULT 'pending',
+			created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_mission_work_items_mission ON mission_work_items(mission_id, node_run_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_mission_work_items_task ON mission_work_items(task_id)`,
+		`CREATE TABLE IF NOT EXISTS memory_consolidation_runs (
+			id          INTEGER PRIMARY KEY AUTOINCREMENT,
+			project_id  INTEGER NOT NULL,
+			mission_id  INTEGER NOT NULL,
+			status      TEXT NOT NULL DEFAULT 'pending_review',
+			proposals   TEXT NOT NULL DEFAULT '[]',
+			reviewed_by INTEGER DEFAULT 0,
+			created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+			applied_at  DATETIME,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_consolidation_project ON memory_consolidation_runs(project_id, status)`,
 	}
 
 	for _, m := range migrations {

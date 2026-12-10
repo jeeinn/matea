@@ -21,10 +21,11 @@ import (
 // Dispatcher orchestrates the event processing pipeline:
 // WebhookEvent → EventResolver → Gate checks → WorkflowContext → TaskQueue.Enqueue → Executor.execute
 type Dispatcher struct {
-	queue    *TaskQueue
-	executor *Executor
-	db       *store.DB
-	giteaCfg atomic.Pointer[config.GiteaConfig]
+	queue       *TaskQueue
+	executor    *Executor
+	db          *store.DB
+	llmRegistry *llm.Registry
+	giteaCfg    atomic.Pointer[config.GiteaConfig]
 
 	// agentsCfg is kept live (hot reload) for templates read on the dispatch
 	// path and for rebuilding the runner factory with new coding backends.
@@ -84,9 +85,10 @@ func NewDispatcher(
 	executor.RegisterOutputSink(store.OutputSinkMissionDoc, NewMissionDocSink(db))
 
 	d := &Dispatcher{
-		queue:    queue,
-		executor: executor,
-		db:       db,
+		queue:       queue,
+		executor:    executor,
+		db:          db,
+		llmRegistry: llmRegistry,
 	}
 	d.giteaCfg.Store(giteaCfg)
 	if agentsCfg != nil {
@@ -95,6 +97,11 @@ func NewDispatcher(
 	if dispatcherCfg != nil {
 		d.dispatcherCfg.Store(dispatcherCfg)
 	}
+
+	// Wire default task callbacks so Mission Pipeline / WorkItems work even
+	// before (or without) SetWorkflowComponents.
+	executor.SetOnComplete(d.onTaskComplete)
+	executor.SetOnFailed(d.onTaskFailed)
 
 	// Wire up Gitea client factory for result writeback
 	var backends *config.AgentBackendsConfig
@@ -222,49 +229,55 @@ func (d *Dispatcher) SetWorkflowComponents(registry *agents.Registry, resolver *
 	d.wfPolicy = wfPolicy
 	d.lifecycle = lifecycle
 
-	// Wire task completion callback for WorkflowContext + Session updates
-	d.executor.SetOnComplete(func(task *store.Task) {
-		if wfMgr == nil || !isIssueWorkflowTask(task) {
-			return
+	d.executor.SetOnComplete(d.onTaskComplete)
+	d.executor.SetOnFailed(d.onTaskFailed)
+}
+
+func (d *Dispatcher) onTaskComplete(task *store.Task) {
+	// P1 Mission Pipeline / WorkItems 回调优先推进节点与分仓聚合
+	d.handleMissionTaskComplete(task)
+
+	if d.wfMgr == nil || !isIssueWorkflowTask(task) {
+		return
+	}
+	ctx, err := d.db.GetWorkflowContext(task.Repo, task.IssueID)
+	if err != nil {
+		log.Printf("[WARN] Failed to get workflow context for task %d completion: %v", task.ID, err)
+		return
+	}
+	if err := d.wfMgr.OnTaskComplete(ctx, task.TaskType, task.PRID, task.SessionID); err != nil {
+		log.Printf("[WARN] Failed to update workflow context after task %d: %v", task.ID, err)
+	}
+	// Update session state
+	if d.sessionSvc != nil && task.SessionID != "" {
+		if session, err := d.db.GetSession(task.SessionID); err == nil {
+			// Extract branch from task result (for DevRunner PR creation)
+			branch := session.Branch
+			if err := d.sessionSvc.CompleteTask(session, task.ID, branch, ""); err != nil {
+				log.Printf("[WARN] Failed to update session after task %d: %v", task.ID, err)
+			}
 		}
+	}
+	// L3 notification (if policy configured)
+	d.postL3Notification(task)
+	d.releaseIssueLock(task.Repo, task.IssueID)
+}
+
+func (d *Dispatcher) onTaskFailed(task *store.Task) {
+	d.handleMissionTaskFailed(task)
+
+	if !isIssueWorkflowTask(task) {
+		return
+	}
+	if d.wfMgr != nil {
 		ctx, err := d.db.GetWorkflowContext(task.Repo, task.IssueID)
 		if err != nil {
-			log.Printf("[WARN] Failed to get workflow context for task %d completion: %v", task.ID, err)
-			return
+			log.Printf("[WARN] Failed to get workflow context for task %d failure: %v", task.ID, err)
+		} else if err := d.wfMgr.OnTaskFailed(ctx, task.TaskType); err != nil {
+			log.Printf("[WARN] Failed to rollback workflow context after task %d: %v", task.ID, err)
 		}
-		if err := wfMgr.OnTaskComplete(ctx, task.TaskType, task.PRID, task.SessionID); err != nil {
-			log.Printf("[WARN] Failed to update workflow context after task %d: %v", task.ID, err)
-		}
-		// Update session state
-		if sessionSvc != nil && task.SessionID != "" {
-			if session, err := d.db.GetSession(task.SessionID); err == nil {
-				// Extract branch from task result (for DevRunner PR creation)
-				branch := session.Branch
-				if err := sessionSvc.CompleteTask(session, task.ID, branch, ""); err != nil {
-					log.Printf("[WARN] Failed to update session after task %d: %v", task.ID, err)
-				}
-			}
-		}
-		// L3 notification (if policy configured)
-		d.postL3Notification(task)
-		d.releaseIssueLock(task.Repo, task.IssueID)
-	})
-
-	// Wire task failure callback: rollback workflow stage + release in-flight lock
-	d.executor.SetOnFailed(func(task *store.Task) {
-		if !isIssueWorkflowTask(task) {
-			return
-		}
-		if wfMgr != nil {
-			ctx, err := d.db.GetWorkflowContext(task.Repo, task.IssueID)
-			if err != nil {
-				log.Printf("[WARN] Failed to get workflow context for task %d failure: %v", task.ID, err)
-			} else if err := wfMgr.OnTaskFailed(ctx, task.TaskType); err != nil {
-				log.Printf("[WARN] Failed to rollback workflow context after task %d: %v", task.ID, err)
-			}
-		}
-		d.releaseIssueLock(task.Repo, task.IssueID)
-	})
+	}
+	d.releaseIssueLock(task.Repo, task.IssueID)
 }
 
 // isIssueWorkflowTask reports whether a task is tied to a single-repo issue/PR

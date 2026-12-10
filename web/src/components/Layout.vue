@@ -19,6 +19,10 @@
           <el-icon><FolderOpened /></el-icon>
           <span>项目管理</span>
         </el-menu-item>
+        <el-menu-item index="/teams">
+          <el-icon><Connection /></el-icon>
+          <span>团队与流程</span>
+        </el-menu-item>
         <el-menu-item index="/agents">
           <el-icon><User /></el-icon>
           <span>Agent 管理</span>
@@ -100,7 +104,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import api from '../api'
-import { Monitor, User, List, Link, UserFilled, Tools, Document, FolderOpened } from '@element-plus/icons-vue'
+import { Monitor, User, List, Link, UserFilled, Tools, Document, FolderOpened, Connection } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/jeeinn/matea/internal/auth"
 	"github.com/jeeinn/matea/internal/config"
+	"github.com/jeeinn/matea/internal/dispatcher"
 	"github.com/jeeinn/matea/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +26,31 @@ func (f *fakeMissionController) EnqueueMissionAnalyze(missionID, agentID int64, 
 	f.calledMissionID = missionID
 	f.calledAgentID = agentID
 	return &store.Task{ID: 99, MissionID: missionID, AgentID: agentID, TaskType: "mission_analyze", Status: store.StatusPending}, nil
+}
+
+func (f *fakeMissionController) StartMission(missionID, overrideAgentID int64, extraPrompt string) (*store.Mission, *store.Task, error) {
+	t, err := f.EnqueueMissionAnalyze(missionID, overrideAgentID, extraPrompt)
+	return &store.Mission{ID: missionID, Status: store.MissionStatusRunning}, t, err
+}
+
+func (f *fakeMissionController) ApproveMissionNode(missionID int64, _ []dispatcher.WorkItemSpec) (*store.Mission, []*store.MissionWorkItem, error) {
+	return &store.Mission{ID: missionID, Status: store.MissionStatusCompleted, CurrentNodeKey: "done"}, nil, nil
+}
+
+func (f *fakeMissionController) DispatchMissionWorkItems(_ int64, _ []dispatcher.WorkItemSpec) ([]*store.MissionWorkItem, error) {
+	return nil, nil
+}
+
+func (f *fakeMissionController) ConsolidateMissionMemories(_ context.Context, missionID int64) (*store.MemoryConsolidationRun, error) {
+	return &store.MemoryConsolidationRun{ID: 1, MissionID: missionID, Status: store.ConsolidationStatusPendingReview, Proposals: "[]"}, nil
+}
+
+func (f *fakeMissionController) ApproveMemoryConsolidation(runID, _ int64) (*store.MemoryConsolidationRun, error) {
+	return &store.MemoryConsolidationRun{ID: runID, Status: store.ConsolidationStatusApplied, Proposals: "[]"}, nil
+}
+
+func (f *fakeMissionController) RejectMemoryConsolidation(runID, _ int64) (*store.MemoryConsolidationRun, error) {
+	return &store.MemoryConsolidationRun{ID: runID, Status: store.ConsolidationStatusRejected, Proposals: "[]"}, nil
 }
 
 func TestWorkbenchAPIEndpoints(t *testing.T) {

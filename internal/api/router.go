@@ -171,8 +171,25 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/missions/{id}", h.authorizeWrap(h.getMission))
 	mux.HandleFunc("POST /api/missions/{id}/start", h.authorizeWrap(h.startMission))
 	mux.HandleFunc("POST /api/missions/{id}/approve", h.authorizeWrap(h.approveMission))
+	mux.HandleFunc("POST /api/missions/{id}/work-items/dispatch", h.authorizeWrap(h.dispatchMissionWorkItems))
+	mux.HandleFunc("POST /api/missions/{id}/consolidate", h.authorizeWrap(h.triggerMissionConsolidation))
 	mux.HandleFunc("POST /api/missions/{id}/documents", h.authorizeWrap(h.saveMissionDocument))
 	mux.HandleFunc("GET /api/missions/{id}/documents/versions", h.authorizeWrap(h.listMissionDocumentVersions))
+
+	// Workbench P1 endpoints: Teams, Project<->Team bindings, Memory Consolidation review
+	mux.HandleFunc("GET /api/teams/presets", h.authorizeWrap(h.listTeamPresets))
+	mux.HandleFunc("GET /api/teams", h.authorizeWrap(h.listTeams))
+	mux.HandleFunc("POST /api/teams", h.authorizeWrap(h.createTeam))
+	mux.HandleFunc("GET /api/teams/{id}", h.authorizeWrap(h.getTeam))
+	mux.HandleFunc("PUT /api/teams/{id}", h.authorizeWrap(h.updateTeam))
+	mux.HandleFunc("DELETE /api/teams/{id}", h.authorizeWrap(h.deleteTeam))
+
+	mux.HandleFunc("GET /api/projects/{id}/teams", h.authorizeWrap(h.listProjectTeams))
+	mux.HandleFunc("PUT /api/projects/{id}/teams", h.authorizeWrap(h.setProjectTeams))
+
+	mux.HandleFunc("GET /api/projects/{id}/memory-consolidations", h.authorizeWrap(h.listProjectMemoryConsolidations))
+	mux.HandleFunc("POST /api/projects/{id}/memory-consolidations/{runId}/approve", h.authorizeWrap(h.approveProjectMemoryConsolidation))
+	mux.HandleFunc("POST /api/projects/{id}/memory-consolidations/{runId}/reject", h.authorizeWrap(h.rejectProjectMemoryConsolidation))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

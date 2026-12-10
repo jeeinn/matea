@@ -147,6 +147,94 @@
                 </el-card>
               </div>
             </el-tab-pane>
+
+            <!-- Tab 3: 关联 Team 绑定（P1 多对多 + 默认 Team + 席位/仓库映射） -->
+            <el-tab-pane label="关联 Team 绑定" name="teams">
+              <div class="toolbar">
+                <span class="hint">为项目绑定多个 Team 模板并设置默认流程；可配置仓库 → Agent 映射供分仓开发自动派发。</span>
+                <div class="btn-group">
+                  <el-button size="small" @click="addTeamBindingRow" :disabled="allTeams.length === 0">绑定 Team</el-button>
+                  <el-button size="small" type="primary" :loading="savingTeams" @click="saveProjectTeams">保存 Team 绑定</el-button>
+                </div>
+              </div>
+
+              <el-empty v-if="allTeams.length === 0" description="暂无可用 Team 模板，请先在「团队与流程」页创建">
+                <el-button type="primary" size="small" @click="$router.push('/teams')">前往创建 Team</el-button>
+              </el-empty>
+              <el-empty v-else-if="editableTeamBindings.length === 0" description="尚未为该项目绑定 Team（新建 Mission 时将走 P0 自由模式）" />
+              <div v-else class="binding-list">
+                <el-card v-for="(tb, idx) in editableTeamBindings" :key="idx" shadow="never" class="binding-card">
+                  <div class="binding-head">
+                    <div class="binding-left">
+                      <el-select v-model="tb.team_id" size="small" placeholder="选择 Team 模板" style="width: 220px">
+                        <el-option v-for="t in allTeams" :key="t.id" :label="`${t.name} (${t.category})`" :value="t.id" />
+                      </el-select>
+                      <el-checkbox v-model="tb.is_default" size="small" @change="(val) => onDefaultTeamChange(idx, val)">
+                        设为项目默认 Team
+                      </el-checkbox>
+                    </div>
+                    <el-button size="small" type="danger" link @click="editableTeamBindings.splice(idx, 1)">解除绑定</el-button>
+                  </div>
+
+                  <div class="repo-map-section">
+                    <div class="repo-map-header">
+                      <span class="hint">仓库 / 席位 → Agent 映射（repo_bindings）</span>
+                      <el-button size="small" link type="primary" @click="addRepoMappingRow(tb)">+ 添加映射</el-button>
+                    </div>
+                    <div v-for="(pair, pIdx) in tb.mappingRows" :key="pIdx" class="mapping-row">
+                      <el-select v-model="pair.repo" size="small" filterable allow-create default-first-option placeholder="目标仓库或角色" style="width: 220px">
+                        <el-option v-for="r in editableRepos" :key="r.repo_full_name" :label="r.repo_full_name" :value="r.repo_full_name" />
+                      </el-select>
+                      <span class="arrow-sep">→</span>
+                      <el-select v-model="pair.agent" size="small" filterable allow-create default-first-option placeholder="执行 Agent 名称或 ID" style="width: 200px">
+                        <el-option v-for="a in allAgents" :key="a.id" :label="`${a.name} (${a.role})`" :value="a.name" />
+                      </el-select>
+                      <el-button size="small" link type="danger" @click="tb.mappingRows.splice(pIdx, 1)">移除</el-button>
+                    </div>
+                  </div>
+                </el-card>
+              </div>
+            </el-tab-pane>
+
+            <!-- Tab 4: 待审记忆变更（P1 MemoryConsolidator 提案审核） -->
+            <el-tab-pane :label="pendingConsolidationCount > 0 ? `待审记忆变更 (${pendingConsolidationCount})` : '待审记忆变更'" name="consolidations">
+              <div class="toolbar">
+                <span class="hint">Mission 完成后由 MemoryConsolidator 自动蒸馏的共享记忆提案，人工批准后以 0.90 置信度入库（受 pinned 保护）。</span>
+                <el-button size="small" @click="loadConsolidations">刷新提案</el-button>
+              </div>
+
+              <el-empty v-if="consolidations.length === 0" description="暂无记忆整理提案记录" />
+              <div v-else class="consolidation-list">
+                <el-card v-for="run in consolidations" :key="run.id" shadow="never" class="consolidation-card">
+                  <div class="mem-header">
+                    <div class="mem-title-line">
+                      <strong>批次 #{{ run.id }}</strong>
+                      <el-tag size="small" effect="plain">Mission #{{ run.mission_id }}</el-tag>
+                      <el-tag size="small" :type="consolidationStatusType(run.status)">{{ consolidationStatusLabel(run.status) }}</el-tag>
+                      <span class="conf-text">{{ formatDate(run.created_at) }}</span>
+                    </div>
+                    <div class="mem-actions" v-if="run.status === 'pending_review'">
+                      <el-button size="small" type="success" @click="approveConsolidation(run)">批准入库</el-button>
+                      <el-button size="small" type="danger" plain @click="rejectConsolidation(run)">驳回</el-button>
+                    </div>
+                  </div>
+
+                  <div class="proposal-list">
+                    <div v-for="(p, pIdx) in parseProposals(run.proposals)" :key="pIdx" class="proposal-item">
+                      <div class="mem-title-line">
+                        <el-tag size="small" :type="p.op === 'SUPERSEDE' ? 'warning' : 'success'" effect="dark">{{ p.op || 'ADD' }}</el-tag>
+                        <el-tag size="small" :type="tierTagType(p.tier)">{{ p.tier }}</el-tag>
+                        <strong>{{ p.title }}</strong>
+                        <code>{{ p.page_key }}</code>
+                      </div>
+                      <p v-if="p.summary" class="mem-summary">{{ p.summary }}</p>
+                      <p v-if="p.reason" class="hint">理由：{{ p.reason }}</p>
+                      <pre class="mem-content">{{ p.content_md }}</pre>
+                    </div>
+                  </div>
+                </el-card>
+              </div>
+            </el-tab-pane>
           </el-tabs>
         </el-card>
       </el-col>
@@ -267,16 +355,25 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
 
 const projects = ref([])
 const vcsProviders = ref([])
+const allTeams = ref([])
+const allAgents = ref([])
 const selectedProject = ref(null)
 const activeTab = ref('repos')
 const editableRepos = ref([])
 const savingRepos = ref(false)
+const editableTeamBindings = ref([])
+const savingTeams = ref(false)
+const consolidations = ref([])
+
+const pendingConsolidationCount = computed(() =>
+  consolidations.value.filter(r => r.status === 'pending_review').length
+)
 
 const showCreateProj = ref(false)
 const newProj = ref({ name: '', slug: '', kind: 'software', description: '' })
@@ -297,11 +394,30 @@ const historyPageKey = ref('')
 const historyItems = ref([])
 
 const tierTagType = (tier) => ({ core: 'primary', procedural: 'success', episodic: 'warning', artifacts: 'info' }[tier] || 'info')
+const consolidationStatusType = (s) => ({ pending_review: 'warning', applied: 'success', rejected: 'info', failed: 'danger' }[s] || 'info')
+const consolidationStatusLabel = (s) => ({ pending_review: '待审核', applied: '已入库', rejected: '已驳回', failed: '失败' }[s] || s)
+const formatDate = (d) => (d ? new Date(d).toLocaleString('zh-CN') : '-')
+
+const parseProposals = (raw) => {
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw || '[]') : (raw || [])
+    return Array.isArray(arr) ? arr : []
+  } catch {
+    return []
+  }
+}
 
 const loadAll = async () => {
-  const [pList, vpList] = await Promise.all([api.get('/projects'), api.get('/vcs-providers')])
+  const [pList, vpList, tList, aList] = await Promise.all([
+    api.get('/projects'),
+    api.get('/vcs-providers'),
+    api.get('/teams'),
+    api.get('/agents')
+  ])
   projects.value = pList || []
   vcsProviders.value = vpList || []
+  allTeams.value = tList || []
+  allAgents.value = aList || []
   if (selectedProject.value) {
     const refreshed = projects.value.find(p => p.id === selectedProject.value.id)
     if (refreshed) selectProject(refreshed)
@@ -314,6 +430,116 @@ const selectProject = (p) => {
   selectedProject.value = p
   editableRepos.value = (p.repos || []).map(r => ({ ...r }))
   loadMemories()
+  loadProjectTeams()
+  loadConsolidations()
+}
+
+const loadProjectTeams = async () => {
+  if (!selectedProject.value) return
+  try {
+    const details = (await api.get(`/projects/${selectedProject.value.id}/teams`)) || []
+    editableTeamBindings.value = details.map(d => {
+      let mapObj = {}
+      try {
+        mapObj = typeof d.repo_bindings === 'string' ? JSON.parse(d.repo_bindings || '{}') : (d.repo_bindings || {})
+      } catch {
+        mapObj = {}
+      }
+      const mappingRows = Object.entries(mapObj).map(([repo, agent]) => ({ repo, agent: String(agent) }))
+      return {
+        team_id: d.team_id,
+        is_default: !!d.is_default,
+        mappingRows
+      }
+    })
+  } catch (e) {
+    ElMessage.error(e.message || '加载项目 Team 绑定失败')
+  }
+}
+
+const addTeamBindingRow = () => {
+  const used = new Set(editableTeamBindings.value.map(b => b.team_id))
+  const candidate = allTeams.value.find(t => !used.has(t.id)) || allTeams.value[0]
+  if (!candidate) return
+  editableTeamBindings.value.push({
+    team_id: candidate.id,
+    is_default: editableTeamBindings.value.length === 0,
+    mappingRows: []
+  })
+}
+
+const onDefaultTeamChange = (idx, checked) => {
+  if (!checked) return
+  editableTeamBindings.value.forEach((b, i) => {
+    if (i !== idx) b.is_default = false
+  })
+}
+
+const addRepoMappingRow = (tb) => {
+  tb.mappingRows.push({
+    repo: editableRepos.value[0]?.repo_full_name || '',
+    agent: allAgents.value.find(a => a.role === 'coder')?.name || allAgents.value[0]?.name || ''
+  })
+}
+
+const saveProjectTeams = async () => {
+  if (!selectedProject.value) return
+  savingTeams.value = true
+  try {
+    const payload = editableTeamBindings.value
+      .filter(b => b.team_id)
+      .map(b => {
+        const repoBindings = {}
+        for (const row of b.mappingRows || []) {
+          if (row.repo && row.agent) {
+            repoBindings[row.repo.trim()] = row.agent.trim()
+          }
+        }
+        return {
+          team_id: b.team_id,
+          is_default: !!b.is_default,
+          repo_bindings: repoBindings
+        }
+      })
+    await api.put(`/projects/${selectedProject.value.id}/teams`, { teams: payload })
+    ElMessage.success('项目 Team 绑定已保存')
+    await loadProjectTeams()
+  } catch (e) {
+    ElMessage.error(e.message || '保存 Team 绑定失败')
+  } finally {
+    savingTeams.value = false
+  }
+}
+
+const loadConsolidations = async () => {
+  if (!selectedProject.value) return
+  try {
+    consolidations.value = (await api.get(`/projects/${selectedProject.value.id}/memory-consolidations`)) || []
+  } catch (e) {
+    ElMessage.error(e.message || '加载待审记忆提案失败')
+  }
+}
+
+const approveConsolidation = async (run) => {
+  if (!selectedProject.value) return
+  try {
+    await api.post(`/projects/${selectedProject.value.id}/memory-consolidations/${run.id}/approve`)
+    ElMessage.success('提案已批准并入库至项目共享记忆（置信度 0.90）')
+    await Promise.all([loadConsolidations(), loadMemories()])
+  } catch (e) {
+    ElMessage.error(e.message || '批准失败')
+  }
+}
+
+const rejectConsolidation = async (run) => {
+  if (!selectedProject.value) return
+  try {
+    await api.post(`/projects/${selectedProject.value.id}/memory-consolidations/${run.id}/reject`)
+    ElMessage.success('已驳回该批次记忆提案')
+    await loadConsolidations()
+  } catch (e) {
+    ElMessage.error(e.message || '驳回失败')
+  }
 }
 
 const addRepoRow = () => {
@@ -583,5 +809,56 @@ onMounted(loadAll)
 }
 .mb-12 {
   margin-bottom: 12px;
+}
+.binding-list,
+.consolidation-list,
+.proposal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.binding-card,
+.consolidation-card {
+  border: 1px solid #e4e7ed;
+}
+.binding-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.binding-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.repo-map-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #ebeef5;
+}
+.repo-map-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.mapping-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+.arrow-sep {
+  color: #909399;
+}
+.proposal-item {
+  padding: 8px 10px;
+  background: #fafafa;
+  border-radius: 6px;
+  border: 1px solid #ebeef5;
 }
 </style>
