@@ -167,16 +167,15 @@ func (db *DB) deliveryExists(deliveryID string) (bool, error) {
 
 // UpdateTaskStatus updates a task's status, result, and error.
 func (db *DB) UpdateTaskStatus(id int64, status, result, errMsg string) error {
-	_, err := db.Exec(`UPDATE tasks SET status=?, result=?, error=?, 
-		CASE WHEN status='running' AND started_at IS NULL THEN started_at=CURRENT_TIMESTAMP END,
-		CASE WHEN status IN ('success','failed') THEN finished_at=CURRENT_TIMESTAMP END
-		WHERE id=?`, status, result, errMsg, id)
+	_, err := db.Exec(`UPDATE tasks SET
+		status = ?,
+		result = ?,
+		error = ?,
+		started_at = CASE WHEN ? = 'running' AND started_at IS NULL THEN CURRENT_TIMESTAMP ELSE started_at END,
+		finished_at = CASE WHEN ? IN ('success', 'failed', 'partial') THEN CURRENT_TIMESTAMP ELSE finished_at END
+		WHERE id = ?`, status, result, errMsg, status, status, id)
 	if err != nil {
-		// Simplified update without CASE
-		_, err2 := db.Exec(`UPDATE tasks SET status=?, result=?, error=? WHERE id=?`, status, result, errMsg, id)
-		if err2 != nil {
-			return fmt.Errorf("update task status: %w", err2)
-		}
+		return fmt.Errorf("update task status: %w", err)
 	}
 	return nil
 }
@@ -200,14 +199,8 @@ func taskScanFields(t *Task) []interface{} {
 	return []interface{}{&t.ID, &t.Event, &t.Repo, &t.IssueID, &t.PRID, &t.AgentID, &t.TaskType, &t.Context, &t.Status, &t.Priority, &t.DeliveryID, &t.BaseBranch, &t.SessionID, &t.Role, &t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.Result, &t.Error, &t.StatusCommentID, &t.MissionID, &t.NodeRunID, &t.WorkItemID, &t.OutputSink}
 }
 
-// ListPendingTasks returns all pending tasks ordered by priority and creation time.
-func (db *DB) ListPendingTasks() ([]*Task, error) {
-	rows, err := db.Query(fmt.Sprintf(`SELECT %s FROM tasks WHERE status='pending' ORDER BY priority DESC, created_at ASC`, taskColumns))
-	if err != nil {
-		return nil, fmt.Errorf("list pending tasks: %w", err)
-	}
-	defer rows.Close()
-
+// scanTasks reads all task rows from an executed query cursor.
+func scanTasks(rows *sql.Rows) ([]*Task, error) {
 	var tasks []*Task
 	for rows.Next() {
 		var t Task
@@ -216,7 +209,20 @@ func (db *DB) ListPendingTasks() ([]*Task, error) {
 		}
 		tasks = append(tasks, &t)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate tasks: %w", err)
+	}
 	return tasks, nil
+}
+
+// ListPendingTasks returns all pending tasks ordered by priority and creation time.
+func (db *DB) ListPendingTasks() ([]*Task, error) {
+	rows, err := db.Query(fmt.Sprintf(`SELECT %s FROM tasks WHERE status='pending' ORDER BY priority DESC, created_at ASC`, taskColumns))
+	if err != nil {
+		return nil, fmt.Errorf("list pending tasks: %w", err)
+	}
+	defer rows.Close()
+	return scanTasks(rows)
 }
 
 // HasRunningTaskForAgent reports whether another task for agentID is currently running.
@@ -304,13 +310,9 @@ func (db *DB) ListTasksFiltered(limit, offset int, status, taskType string, agen
 	}
 	defer rows.Close()
 
-	var tasks []*Task
-	for rows.Next() {
-		var t Task
-		if err := rows.Scan(taskScanFields(&t)...); err != nil {
-			return nil, 0, fmt.Errorf("scan task: %w", err)
-		}
-		tasks = append(tasks, &t)
+	tasks, err := scanTasks(rows)
+	if err != nil {
+		return nil, 0, err
 	}
 	return tasks, total, nil
 }
@@ -322,16 +324,7 @@ func (db *DB) ListTasks(limit, offset int) ([]*Task, error) {
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}
 	defer rows.Close()
-
-	var tasks []*Task
-	for rows.Next() {
-		var t Task
-		if err := rows.Scan(taskScanFields(&t)...); err != nil {
-			return nil, fmt.Errorf("scan task: %w", err)
-		}
-		tasks = append(tasks, &t)
-	}
-	return tasks, nil
+	return scanTasks(rows)
 }
 
 // ListTasksByAgentID returns tasks for a specific agent.
@@ -341,16 +334,7 @@ func (db *DB) ListTasksByAgentID(agentID int64, limit int) ([]*Task, error) {
 		return nil, fmt.Errorf("list tasks by agent: %w", err)
 	}
 	defer rows.Close()
-
-	var tasks []*Task
-	for rows.Next() {
-		var t Task
-		if err := rows.Scan(taskScanFields(&t)...); err != nil {
-			return nil, fmt.Errorf("scan task: %w", err)
-		}
-		tasks = append(tasks, &t)
-	}
-	return tasks, nil
+	return scanTasks(rows)
 }
 
 // HasPendingOrRunningTask checks if there is a pending or running task for the given repo and issue.

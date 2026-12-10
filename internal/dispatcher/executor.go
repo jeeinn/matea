@@ -18,6 +18,7 @@ import (
 	"github.com/jeeinn/matea/internal/mcp"
 	"github.com/jeeinn/matea/internal/sandbox"
 	"github.com/jeeinn/matea/internal/store"
+	"github.com/jeeinn/matea/internal/vcs"
 	"github.com/jeeinn/matea/internal/workflow"
 )
 
@@ -750,11 +751,10 @@ func (e *Executor) writeBackToGitea(task *store.Task) error {
 
 	client := e.giteaFactory.GetGiteaClient(agent.GiteaToken)
 
-	parts := strings.SplitN(task.Repo, "/", 2)
-	if len(parts) != 2 {
+	owner, repo, err := vcs.ParseRepoFullName(task.Repo)
+	if err != nil {
 		return fmt.Errorf("invalid repo format: %s", task.Repo)
 	}
-	owner, repo := parts[0], parts[1]
 
 	commentBody := formatComment(task, agentLabel(agent))
 
@@ -796,12 +796,12 @@ func (e *Executor) writeFailureToGitea(task *store.Task, taskErr error) error {
 	if err := failStatusCard(e.giteaFactory, e.db, agent, task, targetID, taskErr.Error()); err != nil {
 		log.Printf("[WARN] Task %d status card not updated (%v); falling back to a plain failure comment", task.ID, err)
 		client := e.giteaFactory.GetGiteaClient(agent.GiteaToken)
-		parts := strings.SplitN(task.Repo, "/", 2)
-		if len(parts) != 2 {
+		owner, repo, parseErr := vcs.ParseRepoFullName(task.Repo)
+		if parseErr != nil {
 			return fmt.Errorf("invalid repo format: %s", task.Repo)
 		}
 		commentBody := workflow.FormatAgentComment(formatFailureComment(task, taskErr, agentLabel(agent)))
-		if err := client.IssueComment(parts[0], parts[1], targetID, commentBody); err != nil {
+		if err := client.IssueComment(owner, repo, targetID, commentBody); err != nil {
 			return fmt.Errorf("post failure comment: %w", err)
 		}
 	}
@@ -826,11 +826,10 @@ func (e *Executor) writePartialFailureComment(task *store.Task, wbErr error) err
 	if client == nil {
 		return nil
 	}
-	parts := strings.SplitN(task.Repo, "/", 2)
-	if len(parts) != 2 {
+	owner, repo, err := vcs.ParseRepoFullName(task.Repo)
+	if err != nil {
 		return fmt.Errorf("invalid repo format: %s", task.Repo)
 	}
-	owner, repo := parts[0], parts[1]
 	agentName := "unknown"
 	if a, aerr := e.db.GetAgent(task.AgentID); aerr == nil {
 		agentName = agentLabel(a)

@@ -246,6 +246,124 @@ func (db *DB) migrate() error {
 			updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_hub_handles_status ON hub_handles(status)`,
+		// Workbench P0 (Track B+C): pluggable VCS providers, multi-repo Projects,
+		// independent Missions + versioned MissionDocuments, and Project Shared Memory (FTS5).
+		`CREATE TABLE IF NOT EXISTS vcs_providers (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			name         TEXT NOT NULL UNIQUE,
+			driver       TEXT NOT NULL,
+			base_url     TEXT NOT NULL,
+			auth_config  TEXT NOT NULL DEFAULT '{}',
+			capabilities TEXT NOT NULL DEFAULT '{}',
+			status       TEXT NOT NULL DEFAULT 'active',
+			created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS projects (
+			id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+			name                TEXT NOT NULL,
+			slug                TEXT NOT NULL UNIQUE,
+			kind                TEXT NOT NULL DEFAULT 'software',
+			description         TEXT DEFAULT '',
+			repo_links          TEXT NOT NULL DEFAULT '[]',
+			spec_archive_config TEXT NOT NULL DEFAULT '{}',
+			default_policy      TEXT NOT NULL DEFAULT '{}',
+			created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at          DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS project_repos (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			project_id      INTEGER NOT NULL,
+			vcs_provider_id INTEGER NOT NULL,
+			repo_full_name  TEXT NOT NULL,
+			role_tag        TEXT DEFAULT '',
+			default_branch  TEXT DEFAULT '',
+			is_primary      INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(project_id, vcs_provider_id, repo_full_name),
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+			FOREIGN KEY (vcs_provider_id) REFERENCES vcs_providers(id) ON DELETE RESTRICT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_project_repos_project ON project_repos(project_id)`,
+		`CREATE TABLE IF NOT EXISTS missions (
+			id               INTEGER PRIMARY KEY AUTOINCREMENT,
+			title            TEXT NOT NULL,
+			project_id       INTEGER NOT NULL,
+			team_id          INTEGER NOT NULL DEFAULT 0,
+			team_snapshot    TEXT NOT NULL DEFAULT '{}',
+			status           TEXT NOT NULL DEFAULT 'draft',
+			current_node_key TEXT DEFAULT '',
+			difficulty       TEXT DEFAULT '',
+			external_anchor  TEXT DEFAULT '',
+			workflow_run_id  TEXT DEFAULT '',
+			created_by       INTEGER DEFAULT 0,
+			created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_missions_project_status ON missions(project_id, status)`,
+		`CREATE TABLE IF NOT EXISTS mission_documents (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			mission_id    INTEGER NOT NULL,
+			doc_key       TEXT NOT NULL,
+			doc_type      TEXT NOT NULL,
+			title         TEXT NOT NULL,
+			content_md    TEXT DEFAULT '',
+			artifact_path TEXT DEFAULT '',
+			artifact_mime TEXT DEFAULT '',
+			version       INTEGER NOT NULL DEFAULT 1,
+			is_active     INTEGER NOT NULL DEFAULT 1,
+			author_type   TEXT NOT NULL DEFAULT 'human',
+			author_id     INTEGER DEFAULT 0,
+			node_run_id   INTEGER DEFAULT 0,
+			created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_mission_docs_active ON mission_documents(mission_id, doc_key, is_active)`,
+		`CREATE TABLE IF NOT EXISTS project_memories (
+			id                INTEGER PRIMARY KEY AUTOINCREMENT,
+			project_id        INTEGER NOT NULL,
+			page_key          TEXT NOT NULL,
+			tier              TEXT NOT NULL,
+			title             TEXT NOT NULL,
+			summary           TEXT DEFAULT '',
+			content_md        TEXT NOT NULL DEFAULT '',
+			tags              TEXT NOT NULL DEFAULT '[]',
+			search_tokens     TEXT NOT NULL DEFAULT '',
+			source_refs       TEXT NOT NULL DEFAULT '[]',
+			source_mission_id INTEGER DEFAULT 0,
+			confidence        REAL NOT NULL DEFAULT 0.55,
+			status            TEXT NOT NULL DEFAULT 'active',
+			pinned            INTEGER NOT NULL DEFAULT 0,
+			version           INTEGER NOT NULL DEFAULT 1,
+			valid_from        DATETIME DEFAULT CURRENT_TIMESTAMP,
+			valid_to          DATETIME,
+			superseded_by     INTEGER DEFAULT 0,
+			last_confirmed_at DATETIME,
+			created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_project_memories_active ON project_memories(project_id, tier, status, valid_to)`,
+		`CREATE INDEX IF NOT EXISTS idx_project_memories_key ON project_memories(project_id, page_key, version)`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS project_memories_fts USING fts5(
+			title, summary, content_md, tags, search_tokens,
+			content='project_memories', content_rowid='id',
+			tokenize='unicode61'
+		)`,
+		`CREATE TRIGGER IF NOT EXISTS project_memories_ai AFTER INSERT ON project_memories BEGIN
+			INSERT INTO project_memories_fts(rowid, title, summary, content_md, tags, search_tokens)
+			VALUES (new.id, new.title, new.summary, new.content_md, new.tags, new.search_tokens);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS project_memories_ad AFTER DELETE ON project_memories BEGIN
+			INSERT INTO project_memories_fts(project_memories_fts, rowid, title, summary, content_md, tags, search_tokens)
+			VALUES ('delete', old.id, old.title, old.summary, old.content_md, old.tags, old.search_tokens);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS project_memories_au AFTER UPDATE ON project_memories BEGIN
+			INSERT INTO project_memories_fts(project_memories_fts, rowid, title, summary, content_md, tags, search_tokens)
+			VALUES ('delete', old.id, old.title, old.summary, old.content_md, old.tags, old.search_tokens);
+			INSERT INTO project_memories_fts(rowid, title, summary, content_md, tags, search_tokens)
+			VALUES (new.id, new.title, new.summary, new.content_md, new.tags, new.search_tokens);
+		END`,
 	}
 
 	for _, m := range migrations {
