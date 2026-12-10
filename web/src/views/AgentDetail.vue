@@ -32,14 +32,23 @@
               <div class="form-tip">Assign Agent 后的角色行为</div>
             </el-form-item>
             <el-form-item label="Gitea 用户">
-              <el-input :model-value="form.gitea_username" disabled />
+              <div style="width: 100%">
+                <el-tag v-if="!form.gitea_username" size="small" type="info" style="margin-bottom: 6px">
+                  未绑定（纯工作台 Agent）
+                </el-tag>
+                <el-input
+                  v-model="form.gitea_username"
+                  placeholder="未绑定（纯工作台 Agent）；如需直连 Gitea Webhook 可在此填写用户名"
+                  clearable
+                />
+              </div>
+              <div class="form-tip">留空即为纯工作台 Agent；填写或清空并保存可完成 Gitea 账号补绑或解绑</div>
             </el-form-item>
             <el-form-item label="关联仓库">
-              <el-select v-model="form.repos" multiple filterable placeholder="选择仓库（可多选）" style="width: 100%">
+              <el-select v-model="form.repos" multiple filterable placeholder="选择仓库（可选，兼容单仓 Webhook）" style="width: 100%">
                 <el-option v-for="r in repoList" :key="r.full_name" :label="r.full_name" :value="r.full_name" />
               </el-select>
-              <div class="form-tip">自动将 Agent 添加为仓库协作者（用于创建 PR）。也可以在 Gitea 仓库设置 → 协作者中手动添加</div>
-              <el-alert v-if="!form.repos || form.repos.length === 0" title="Agent 需要至少关联一个仓库才能获得协作者权限，用于创建 PR" type="warning" :closable="false" show-icon style="margin-top: 8px" />
+              <div class="form-tip">跨仓与多仓库权限已由「项目管理（Project）」统一维护；仅旧版单仓 Gitea Webhook / Assign 直连需要在此添加仓库协作者</div>
             </el-form-item>
 
             <el-divider content-position="left">LLM 配置</el-divider>
@@ -231,7 +240,8 @@ const {
   effectiveProviderNames,
   createEmptyAgentForm,
   loopDefaults,
-  defaultLoopConfig
+  defaultLoopConfig,
+  giteaConfigured
 } = useAgentDefaults()
 
 const activeTab = ref('info')
@@ -309,6 +319,10 @@ const onProviderChange = (providerName) => {
 }
 
 const loadRepos = async () => {
+  if (!giteaConfigured.value) {
+    repoList.value = []
+    return
+  }
   try {
     repoList.value = await api.get('/repos') || []
   } catch {

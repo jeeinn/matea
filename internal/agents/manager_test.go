@@ -381,3 +381,110 @@ func TestUpdateAgent_SkipsProvisionWhenDisabled(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "manual-token", got.GiteaToken, "existing token must be preserved when provisioning disabled")
 }
+
+// TestCreateAgent_WorkbenchOnlySkipsGiteaEvenWhenAutoProvisionOn verifies that
+// empty gitea_username creates pure workbench agents without calling Gitea API.
+func TestCreateAgent_WorkbenchOnlySkipsGiteaEvenWhenAutoProvisionOn(t *testing.T) {
+	mgr := newTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("Gitea API must not be called for workbench-only agent: %s %s", r.Method, r.URL.Path)
+	})
+	reg := NewRegistry()
+	mgr.SetRegistry(reg)
+
+	a1, err := mgr.CreateAgent(CreateAgentRequest{
+		Name:          "wb-analyst",
+		GiteaUsername: "",
+		Role:          store.RoleAnalyze,
+		Provider:      "deepseek",
+		Model:         "deepseek-v4-flash",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, a1.GiteaUsername)
+	assert.Empty(t, a1.GiteaToken)
+	assert.False(t, a1.ManagedByMatea)
+
+	// 第二个空 GiteaUsername（带空格）也应创建成功且不触发 Gitea 调用
+	a2, err := mgr.CreateAgent(CreateAgentRequest{
+		Name:          "wb-coder",
+		GiteaUsername: "   ",
+		Role:          store.RoleCoder,
+		Provider:      "deepseek",
+		Model:         "deepseek-v4-flash",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, a2.GiteaUsername)
+	assert.NotEqual(t, a1.ID, a2.ID)
+
+	assert.NotNil(t, reg.GetByID(a1.ID))
+	assert.NotNil(t, reg.GetByID(a2.ID))
+	assert.Nil(t, reg.GetByGiteaUsername(""))
+}
+
+// TestUpdateAgent_BindAndUnbindGiteaUsername verifies updating a workbench-only
+// agent without Gitea, later binding a Gitea account, and unbinding it again.
+func TestUpdateAgent_BindAndUnbindGiteaUsername(t *testing.T) {
+	var giteaCalls int
+	mgr := newTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		giteaCalls++
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/users/late-bot":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/users":
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(gitea.UserResponse{ID: 77, Login: "late-bot"})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/tokens"):
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(gitea.TokenResponse{SHA1: "late-bot-token"})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	})
+	reg := NewRegistry()
+	mgr.SetRegistry(reg)
+
+	agent, err := mgr.CreateAgent(CreateAgentRequest{
+		Name:     "wb-agent",
+		Role:     store.RoleAnalyze,
+		Provider: "deepseek",
+		Model:    "deepseek-v4-flash",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 0, giteaCalls)
+
+	// 1. 纯工作台状态下更新名称：仍不调用 Gitea
+	agent.Name = "wb-agent-v2"
+	require.NoError(t, mgr.UpdateAgent(agent, false))
+	assert.Equal(t, 0, giteaCalls)
+
+	// 2. 补绑 Gitea 账号：触发 EnsureGiteaAccount 并落库 + 刷新注册表
+	agent.GiteaUsername = "late-bot"
+	require.NoError(t, mgr.UpdateAgent(agent, false))
+	assert.Greater(t, giteaCalls, 0)
+	got, err := mgr.db.GetAgent(agent.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "late-bot", got.GiteaUsername)
+	assert.Equal(t, "late-bot-token", got.GiteaToken)
+	assert.True(t, got.ManagedByMatea)
+	require.NotNil(t, reg.GetByGiteaUsername("late-bot"))
+
+	// 3. 解绑 Gitea 账号：不再调用 Gitea，清掉 token 和注册表旧键
+	callsBeforeUnbind := giteaCalls
+	agent.GiteaUsername = ""
+	require.NoError(t, mgr.UpdateAgent(agent, false))
+	assert.Equal(t, callsBeforeUnbind, giteaCalls)
+	got, err = mgr.db.GetAgent(agent.ID)
+	require.NoError(t, err)
+	assert.Empty(t, got.GiteaUsername)
+	assert.Empty(t, got.GiteaToken)
+	assert.False(t, got.ManagedByMatea)
+	assert.Nil(t, reg.GetByGiteaUsername("late-bot"))
+	assert.NotNil(t, reg.GetByID(agent.ID))
+}
+
+func TestAddCollaboratorToRepos_EmptyUsernameNoOp(t *testing.T) {
+	mgr := newTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("Gitea API must not be called when username is empty: %s %s", r.Method, r.URL.Path)
+	})
+	assert.Nil(t, mgr.AddCollaboratorToRepos("", []string{"acme/app"}))
+	assert.Nil(t, mgr.AddCollaboratorToRepos("   ", []string{"acme/app"}))
+}

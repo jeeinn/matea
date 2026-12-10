@@ -18,7 +18,12 @@
             <el-link type="primary" @click="router.push(`/agents/${row.id}`)">{{ row.name }}</el-link>
           </template>
         </el-table-column>
-        <el-table-column prop="gitea_username" label="Gitea 用户" />
+        <el-table-column prop="gitea_username" label="Gitea 用户">
+          <template #default="{ row }">
+            <span v-if="row.gitea_username">{{ row.gitea_username }}</span>
+            <el-tag v-else size="small" type="info">工作台模式</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="角色" width="100">
           <template #default="{ row }">
             <el-tag v-if="row.role === 'analyze'" type="primary" size="small">分析</el-tag>
@@ -69,21 +74,13 @@
         <el-form-item label="名称">
           <el-input v-model="form.name" placeholder="如 code-reviewer" />
         </el-form-item>
-        <el-form-item label="Gitea 用户名">
-          <el-input v-model="form.gitea_username" :disabled="!!editingAgent" placeholder="自动创建 Gitea 账号" />
-          <div v-if="editingAgent" class="form-tip">创建后不可修改</div>
-        </el-form-item>
-        <el-form-item label=" ">
-          <el-checkbox v-model="form.take_over_gitea_user">接管已存在的 Gitea 账号</el-checkbox>
-          <div class="form-tip">仅当确认该账号可交由 Matea 管理时勾选：将通过管理员 API 重置其密码并生成新 Token；不勾选时遇到同名非托管账号会报错（防劫持保护）</div>
-        </el-form-item>
         <el-form-item label="角色">
           <el-select v-model="form.role" placeholder="选择角色" style="width: 100%" @change="onRoleChange">
             <el-option label="分析 (analyze)" value="analyze" />
             <el-option label="开发 (coder)" value="coder" />
             <el-option label="审查 (review)" value="review" />
           </el-select>
-          <div class="form-tip">角色决定 Assign 后的行为：分析=只读分析，开发=读写代码，审查=只读审查</div>
+          <div class="form-tip">角色决定 Agent 的工作定位与权限：分析=只读分析，开发=读写代码，审查=只读审查</div>
           <el-button
             v-if="!editingAgent"
             type="primary"
@@ -108,13 +105,6 @@
           <div class="form-tip">
             编码阶段的执行后端。builtin 为内置 AgentLoop，hub-opencode 为远程 OpenCode 服务。切换后端会清空下方后端专属配置。
           </div>
-        </el-form-item>
-        <el-form-item label="关联仓库">
-          <el-select v-model="form.repos" multiple filterable placeholder="选择仓库（可多选）" style="width: 100%">
-            <el-option v-for="r in repoList" :key="r.full_name" :label="r.full_name" :value="r.full_name" />
-          </el-select>
-          <div class="form-tip">自动将 Agent 添加为仓库协作者（用于创建 PR）。也可以在 Gitea 仓库设置 → 协作者中手动添加</div>
-          <el-alert v-if="!form.repos || form.repos.length === 0" title="Agent 需要至少关联一个仓库才能获得协作者权限，用于创建 PR" type="warning" :closable="false" show-icon style="margin-top: 8px" />
         </el-form-item>
         <!-- builtin 后端：Provider / Model 来自系统 LLM 配置（llm.providers） -->
         <el-form-item label="Provider" v-if="isBuiltinBackend">
@@ -223,6 +213,37 @@
         <el-form-item label="System Prompt">
           <el-input v-model="form.system_prompt" type="textarea" :rows="5" placeholder="Agent 的系统提示词" />
         </el-form-item>
+
+        <!-- 折叠：Gitea 直连集成（可选） -->
+        <el-collapse v-model="giteaOpen" style="margin-bottom: 12px">
+          <el-collapse-item title="Gitea 直连集成（可选，留空即创建纯工作台 Agent）" name="gitea">
+            <el-alert
+              type="info"
+              :closable="false"
+              show-icon
+              title="跨仓与多仓库权限已由「项目管理（Project）」统一维护。此处仅在需要旧版单仓 Gitea Webhook / Assign 触发时按需配置。"
+              style="margin-bottom: 14px"
+            />
+            <el-form-item label="Gitea 用户名">
+              <el-input
+                v-model="form.gitea_username"
+                placeholder="留空即创建纯工作台 Agent；填写后用于 Gitea Assign / Webhook"
+                clearable
+              />
+              <div class="form-tip">留空将跳过 Gitea 账号创建与绑定；可随时在编辑时补绑或清空解绑</div>
+            </el-form-item>
+            <el-form-item label=" ">
+              <el-checkbox v-model="form.take_over_gitea_user">接管已存在的 Gitea 账号</el-checkbox>
+              <div class="form-tip">仅当确认该账号可交由 Matea 管理时勾选：将通过管理员 API 重置其密码并生成新 Token；不勾选时遇到同名非托管账号会报错（防劫持保护）</div>
+            </el-form-item>
+            <el-form-item label="关联仓库">
+              <el-select v-model="form.repos" multiple filterable placeholder="选择仓库（可选，兼容单仓 Webhook）" style="width: 100%">
+                <el-option v-for="r in repoList" :key="r.full_name" :label="r.full_name" :value="r.full_name" />
+              </el-select>
+              <div class="form-tip">跨仓与多仓库权限已由「项目管理（Project）」统一维护；仅旧版单仓 Webhook 触发需要在此添加协作者</div>
+            </el-form-item>
+          </el-collapse-item>
+        </el-collapse>
 
         <!-- 折叠：高级配置 -->
         <el-collapse v-model="advancedOpen">
@@ -355,7 +376,8 @@ const {
   createEmptyAgentForm,
   loopDefaults,
   defaultLoopConfig,
-  backends
+  backends,
+  giteaConfigured
 } = useAgentDefaults()
 
 const systemDefaultOutput = DEFAULT_AGENT_MAX_OUTPUT_TOKENS
@@ -372,6 +394,7 @@ const showCreateDialog = ref(false)
 const editingAgent = ref(null)
 const builtinTemplates = ref([])
 const selectedTemplate = ref('')
+const giteaOpen = ref([])
 const advancedOpen = ref([])
 const repoList = ref([])
 
@@ -480,9 +503,13 @@ const applyRoleWizard = (role) => {
   form.value.name = name
   // 设置 backend 为 builtin（与 1.2.6 的归一化函数配合，无顺序依赖）
   form.value.backend = 'builtin'
-  // 设置 gitea_username 为与 name 相同（配合任务 1.1.3 的自动映射）
-  form.value.gitea_username = name
-  ElMessage.success(`已应用 ${roleLabel(role)} 向导：命名 + Backend + Gitea 用户名 + 默认 Prompt`)
+  // 仅当用户已展开 Gitea 直连面板或已填写 Gitea 用户名时才预填，避免纯工作台模式误触发 Gitea 建号
+  if (giteaOpen.value.includes('gitea') || (form.value.gitea_username || '').trim()) {
+    form.value.gitea_username = name
+    ElMessage.success(`已应用 ${roleLabel(role)} 向导：命名 + Backend + Gitea 用户名 + 默认 Prompt`)
+  } else {
+    ElMessage.success(`已应用 ${roleLabel(role)} 向导：命名 + Backend + 默认 Prompt（纯工作台模式）`)
+  }
 }
 
 const loadModelCatalog = async () => {
@@ -585,6 +612,10 @@ const loadTemplates = async () => {
 }
 
 const loadRepos = async () => {
+  if (!giteaConfigured.value) {
+    repoList.value = []
+    return
+  }
   try {
     repoList.value = await api.get('/repos') || []
   } catch {
@@ -610,6 +641,7 @@ const openCreateDialog = async () => {
   editingAgent.value = null
   form.value = createEmptyAgentForm()
   selectedTemplate.value = ''
+  giteaOpen.value = []
   showCreateDialog.value = true
   await loadModelsForProvider(form.value.provider)
 }
@@ -639,6 +671,7 @@ const editAgent = async (agent) => {
     backend_options: agent.backend_options || {}
   }
   selectedTemplate.value = ''
+  giteaOpen.value = (agent.gitea_username || (Array.isArray(agent.repos) && agent.repos.length > 0)) ? ['gitea'] : []
   showCreateDialog.value = true
   await loadModelsForProvider(form.value.provider)
 }
@@ -700,10 +733,10 @@ const deleteAgent = async (agent) => {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   loadAgents()
   loadTemplates()
-  loadProviders()
+  await loadProviders()
   loadRepos()
 })
 </script>

@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -535,4 +537,178 @@ func TestTaskColumnsAndScanConsistency(t *testing.T) {
 	assert.Equal(t, task.BaseBranch, got.BaseBranch)
 	assert.Equal(t, task.SessionID, got.SessionID)
 	assert.Equal(t, task.Role, got.Role)
+}
+
+func TestAgentEmptyGiteaUsernamePartialUnique(t *testing.T) {
+	db := newTestDB(t)
+
+	// 连续创建 2 个 gitea_username == "" 的纯工作台 Agent 均应成功
+	a1 := &Agent{Name: "workbench-1", GiteaUsername: "", Role: RoleAnalyze, Status: "active"}
+	a2 := &Agent{Name: "workbench-2", GiteaUsername: "", Role: RoleCoder, Status: "active"}
+	require.NoError(t, db.CreateAgent(a1))
+	require.NoError(t, db.CreateAgent(a2))
+	assert.NotEqual(t, a1.ID, a2.ID)
+
+	// 空用户名查询绝不误匹配未绑定 Gitea 的 Agent
+	_, err := db.GetAgentByGiteaUsername("")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sql.ErrNoRows)
+
+	_, err = db.GetAgentByGiteaUsername("   ")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sql.ErrNoRows)
+
+	// 两个相同非空 gitea_username 仍应触发唯一约束报错
+	b1 := &Agent{Name: "gitea-1", GiteaUsername: "bot-same", GiteaToken: "tok1", Role: RoleAnalyze, Status: "active"}
+	b2 := &Agent{Name: "gitea-2", GiteaUsername: "bot-same", GiteaToken: "tok2", Role: RoleReview, Status: "active"}
+	require.NoError(t, db.CreateAgent(b1))
+	err = db.CreateAgent(b2)
+	require.Error(t, err)
+
+	// 支持后续补绑与解绑 gitea_username
+	a1.GiteaUsername = "late-bound-bot"
+	require.NoError(t, db.UpdateAgent(a1))
+	got, err := db.GetAgentByGiteaUsername("late-bound-bot")
+	require.NoError(t, err)
+	assert.Equal(t, a1.ID, got.ID)
+
+	a1.GiteaUsername = ""
+	require.NoError(t, db.UpdateAgent(a1))
+	_, err = db.GetAgentByGiteaUsername("late-bound-bot")
+	assert.ErrorIs(t, err, sql.ErrNoRows)
+}
+
+func TestMigrateLegacyAgentsUniqueConstraintPreservesDataAndFKs(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-agents.db")
+
+	// 构造老版本 schema（agents.gitea_username 带表级 UNIQUE）及存量关联数据
+	rawDB, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = rawDB.Exec(`PRAGMA foreign_keys = ON`)
+	require.NoError(t, err)
+
+	legacySchema := []string{
+		`CREATE TABLE agents (
+			id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+			name               TEXT NOT NULL,
+			gitea_username     TEXT NOT NULL UNIQUE,
+			gitea_token        TEXT NOT NULL,
+			avatar_url         TEXT DEFAULT '',
+			provider           TEXT NOT NULL DEFAULT 'deepseek',
+			model              TEXT NOT NULL DEFAULT 'deepseek-v4-flash',
+			max_output_tokens  INTEGER DEFAULT 8192,
+			max_input_tokens   INTEGER DEFAULT 115200,
+			temperature        REAL DEFAULT 0.3,
+			timeout            TEXT DEFAULT '5m',
+			system_prompt      TEXT NOT NULL DEFAULT '',
+			user_template      TEXT NOT NULL DEFAULT '',
+			status             TEXT DEFAULT 'active',
+			backend            TEXT DEFAULT 'builtin',
+			backend_options    TEXT DEFAULT '{}',
+			created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at         DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE tasks (
+			id          INTEGER PRIMARY KEY AUTOINCREMENT,
+			event       TEXT NOT NULL,
+			repo        TEXT NOT NULL,
+			issue_id    INTEGER NOT NULL,
+			agent_id    INTEGER NOT NULL,
+			task_type   TEXT NOT NULL DEFAULT 'trigger',
+			context     TEXT DEFAULT '',
+			status      TEXT NOT NULL DEFAULT 'pending',
+			priority    INTEGER DEFAULT 0,
+			delivery_id TEXT DEFAULT '',
+			created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+			started_at  DATETIME,
+			finished_at DATETIME,
+			result      TEXT DEFAULT '',
+			error       TEXT DEFAULT '',
+			FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+		)`,
+		`CREATE TABLE prompt_history (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			agent_id      INTEGER NOT NULL,
+			system_prompt TEXT NOT NULL,
+			user_template TEXT NOT NULL,
+			version       INTEGER NOT NULL,
+			is_active     INTEGER DEFAULT 1,
+			note          TEXT DEFAULT '',
+			created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+			created_by    TEXT DEFAULT 'admin',
+			FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+		)`,
+		`INSERT INTO agents (id, name, gitea_username, gitea_token, provider, model, system_prompt, status)
+		 VALUES (1, 'legacy-analyst', 'bot-analyst', 'tok-1', 'deepseek', 'deepseek-chat', 'sys-1', 'active')`,
+		`INSERT INTO agents (id, name, gitea_username, gitea_token, provider, model, system_prompt, status)
+		 VALUES (2, 'legacy-coder', 'bot-coder', 'tok-2', 'deepseek', 'deepseek-chat', 'sys-2', 'active')`,
+		`INSERT INTO tasks (id, event, repo, issue_id, agent_id, task_type, status, delivery_id)
+		 VALUES (10, 'issues', 'acme/app', 42, 1, 'analyze_issue', 'completed', 'del-10')`,
+		`INSERT INTO tasks (id, event, repo, issue_id, agent_id, task_type, status, delivery_id)
+		 VALUES (11, 'issues', 'acme/app', 43, 2, 'solve_issue', 'pending', 'del-11')`,
+		`INSERT INTO prompt_history (id, agent_id, system_prompt, user_template, version, is_active, note)
+		 VALUES (20, 1, 'sys-1', 'tpl-1', 1, 1, 'init')`,
+		`INSERT INTO prompt_history (id, agent_id, system_prompt, user_template, version, is_active, note)
+		 VALUES (21, 2, 'sys-2', 'tpl-2', 1, 1, 'init-coder')`,
+	}
+	for _, stmt := range legacySchema {
+		_, err = rawDB.Exec(stmt)
+		require.NoError(t, err, "exec legacy stmt: %s", stmt)
+	}
+	require.NoError(t, rawDB.Close())
+
+	// 用 store.Open 触发安全迁移
+	db, err := Open(dbPath)
+	require.NoError(t, err)
+
+	// 验证 PRAGMA foreign_keys 已恢复为 ON
+	var fkEnabled int
+	require.NoError(t, db.QueryRow(`PRAGMA foreign_keys`).Scan(&fkEnabled))
+	assert.Equal(t, 1, fkEnabled)
+
+	// 验证存量 agents、tasks、prompt_history 100% 保留
+	a1, err := db.GetAgent(1)
+	require.NoError(t, err)
+	assert.Equal(t, "legacy-analyst", a1.Name)
+	assert.Equal(t, "bot-analyst", a1.GiteaUsername)
+	assert.Equal(t, "tok-1", a1.GiteaToken)
+
+	a2, err := db.GetAgent(2)
+	require.NoError(t, err)
+	assert.Equal(t, "legacy-coder", a2.Name)
+	assert.Equal(t, "bot-coder", a2.GiteaUsername)
+
+	t10, err := db.GetTask(10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), t10.AgentID)
+	assert.Equal(t, "acme/app", t10.Repo)
+
+	t11, err := db.GetTask(11)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), t11.AgentID)
+
+	var phCount int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM prompt_history WHERE agent_id IN (1, 2)`).Scan(&phCount))
+	assert.Equal(t, 2, phCount)
+
+	// 迁移后应允许创建多个 gitea_username == "" 的纯工作台 Agent
+	wb1 := &Agent{Name: "wb-1", GiteaUsername: "", Role: RoleAnalyze, Status: "active"}
+	wb2 := &Agent{Name: "wb-2", GiteaUsername: "", Role: RoleCoder, Status: "active"}
+	require.NoError(t, db.CreateAgent(wb1))
+	require.NoError(t, db.CreateAgent(wb2))
+
+	// 相同非空 gitea_username 仍应报错
+	dup := &Agent{Name: "dup-analyst", GiteaUsername: "bot-analyst", Role: RoleAnalyze, Status: "active"}
+	assert.Error(t, db.CreateAgent(dup))
+
+	require.NoError(t, db.Close())
+
+	// 二次 Open 幂等性验证
+	db2, err := Open(dbPath)
+	require.NoError(t, err)
+	defer db2.Close()
+
+	list, err := db2.ListAgents()
+	require.NoError(t, err)
+	assert.Len(t, list, 4)
 }

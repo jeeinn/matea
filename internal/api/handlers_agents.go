@@ -84,10 +84,10 @@ func (h *Handler) createAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Add agent as collaborator to selected repos
+	// Add agent as collaborator to selected repos (only when bound to a Gitea user)
 	var repoWarnings []string
-	if len(req.Repos) > 0 {
-		repoWarnings = h.manager.AddCollaboratorToRepos(req.GiteaUsername, req.Repos)
+	if agent.GiteaUsername != "" && len(req.Repos) > 0 {
+		repoWarnings = h.manager.AddCollaboratorToRepos(agent.GiteaUsername, req.Repos)
 	}
 
 	resp := map[string]interface{}{
@@ -129,10 +129,11 @@ func (h *Handler) updateAgent(w http.ResponseWriter, r *http.Request) {
 	oldSysPrompt := agent.SystemPrompt
 	oldUsrTemplate := agent.UserTemplate
 
-	// Decode into a temp struct to capture extra fields (repos)
+	// Decode into a temp struct to capture extra fields (repos) and optional gitea_username
 	var req struct {
 		store.Agent
-		Repos []string `json:"repos"`
+		GiteaUsername *string  `json:"gitea_username"`
+		Repos         []string `json:"repos"`
 		// TakeOverGiteaUser explicitly hands an existing non-Matea-managed
 		// Gitea account to Matea (password reset via Admin API).
 		TakeOverGiteaUser bool `json:"take_over_gitea_user"`
@@ -143,6 +144,9 @@ func (h *Handler) updateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// Copy decoded fields to agent
 	agent.Name = req.Name
+	if req.GiteaUsername != nil {
+		agent.GiteaUsername = *req.GiteaUsername
+	}
 	agent.Provider = req.Provider
 	agent.Model = req.Model
 	agent.MaxOutputTokens = req.MaxOutputTokens
@@ -179,9 +183,9 @@ func (h *Handler) updateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Add agent as collaborator to newly selected repos
+	// Add agent as collaborator to newly selected repos (only when bound to a Gitea user)
 	var repoWarnings []string
-	if len(req.Repos) > 0 {
+	if agent.GiteaUsername != "" && len(req.Repos) > 0 {
 		repoWarnings = h.manager.AddCollaboratorToRepos(agent.GiteaUsername, req.Repos)
 	}
 

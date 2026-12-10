@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -55,8 +56,8 @@ func (db *DB) migrate() error {
 		`CREATE TABLE IF NOT EXISTS agents (
 			id                 INTEGER PRIMARY KEY AUTOINCREMENT,
 			name               TEXT NOT NULL,
-			gitea_username     TEXT NOT NULL UNIQUE,
-			gitea_token        TEXT NOT NULL,
+			gitea_username     TEXT NOT NULL DEFAULT '',
+			gitea_token        TEXT NOT NULL DEFAULT '',
 			avatar_url         TEXT DEFAULT '',
 			provider           TEXT NOT NULL DEFAULT 'deepseek',
 			model              TEXT NOT NULL DEFAULT 'deepseek-v4-flash',
@@ -67,7 +68,7 @@ func (db *DB) migrate() error {
 			system_prompt      TEXT NOT NULL DEFAULT '',
 			user_template      TEXT NOT NULL DEFAULT '',
 			status             TEXT DEFAULT 'active',
-			backend            TEXT DEFAULT 'internal',
+			backend            TEXT DEFAULT 'builtin',
 			backend_options    TEXT DEFAULT '{}',
 			created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
 			updated_at         DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -450,7 +451,151 @@ func (db *DB) migrate() error {
 		return err
 	}
 
+	if err := db.migrateAgentsGiteaUsernameUnique(); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// migrateAgentsGiteaUsernameUnique relaxes the legacy table-level UNIQUE constraint
+// on agents.gitea_username into a partial unique index covering only non-empty
+// usernames, allowing multiple workbench-only agents (gitea_username == ”) while
+// preserving uniqueness for Gitea-bound agents. Safe and idempotent on both fresh
+// and legacy databases; preserves all rows and referencing foreign keys.
+func (db *DB) migrateAgentsGiteaUsernameUnique() error {
+	var tableSQL string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='agents'`).Scan(&tableSQL); err != nil {
+		return fmt.Errorf("inspect agents schema: %w", err)
+	}
+
+	if strings.Contains(strings.ToUpper(tableSQL), "UNIQUE") {
+		if err := db.rebuildAgentsTableWithoutUnique(); err != nil {
+			return err
+		}
+	}
+
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_gitea_username_nonempty ON agents(gitea_username) WHERE gitea_username != ''`); err != nil {
+		return fmt.Errorf("create partial unique index on agents.gitea_username: %w", err)
+	}
+	return nil
+}
+
+// rebuildAgentsTableWithoutUnique rebuilds the agents table without the column-level
+// UNIQUE constraint on gitea_username. PRAGMA foreign_keys MUST be toggled outside
+// the transaction so SQLite honours it and referencing tables (tasks, prompt_history)
+// are not cascaded when dropping the old table.
+func (db *DB) rebuildAgentsTableWithoutUnique() error {
+	var beforeCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM agents`).Scan(&beforeCount); err != nil {
+		return fmt.Errorf("count agents before migration: %w", err)
+	}
+
+	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("disable foreign keys for agents migration: %w", err)
+	}
+	defer func() {
+		_, _ = db.Exec(`PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin agents migration tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS agents_new`); err != nil {
+		return fmt.Errorf("cleanup agents_new: %w", err)
+	}
+
+	createNewSQL := `CREATE TABLE agents_new (
+		id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+		name               TEXT NOT NULL,
+		gitea_username     TEXT NOT NULL DEFAULT '',
+		gitea_token        TEXT NOT NULL DEFAULT '',
+		avatar_url         TEXT DEFAULT '',
+		provider           TEXT NOT NULL DEFAULT 'deepseek',
+		model              TEXT NOT NULL DEFAULT 'deepseek-v4-flash',
+		max_output_tokens  INTEGER DEFAULT 8192,
+		max_input_tokens   INTEGER DEFAULT 115200,
+		temperature        REAL DEFAULT 0.3,
+		timeout            TEXT DEFAULT '5m',
+		system_prompt      TEXT NOT NULL DEFAULT '',
+		user_template      TEXT NOT NULL DEFAULT '',
+		loop_config        TEXT DEFAULT '{}',
+		repos              TEXT DEFAULT '[]',
+		role               TEXT NOT NULL DEFAULT 'analyze',
+		status             TEXT DEFAULT 'active',
+		backend            TEXT DEFAULT 'builtin',
+		backend_options    TEXT DEFAULT '{}',
+		tool_pack          TEXT DEFAULT '',
+		mcp_servers        TEXT DEFAULT '[]',
+		managed_by_matea   INTEGER DEFAULT 0,
+		created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at         DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`
+	if _, err := tx.Exec(createNewSQL); err != nil {
+		return fmt.Errorf("create agents_new: %w", err)
+	}
+
+	copySQL := `INSERT INTO agents_new (
+		id, name, gitea_username, gitea_token, avatar_url, provider, model,
+		max_output_tokens, max_input_tokens, temperature, timeout, system_prompt, user_template,
+		loop_config, repos, role, status, backend, backend_options, tool_pack, mcp_servers,
+		managed_by_matea, created_at, updated_at
+	)
+	SELECT
+		id, name, COALESCE(gitea_username, ''), COALESCE(gitea_token, ''),
+		COALESCE(avatar_url, ''), COALESCE(provider, 'deepseek'), COALESCE(model, 'deepseek-v4-flash'),
+		COALESCE(max_output_tokens, 8192), COALESCE(max_input_tokens, 115200),
+		COALESCE(temperature, 0.3), COALESCE(timeout, '5m'),
+		COALESCE(system_prompt, ''), COALESCE(user_template, ''),
+		COALESCE(loop_config, '{}'), COALESCE(repos, '[]'),
+		COALESCE(role, 'analyze'), COALESCE(status, 'active'),
+		COALESCE(backend, 'builtin'), COALESCE(backend_options, '{}'),
+		COALESCE(tool_pack, ''), COALESCE(mcp_servers, '[]'),
+		COALESCE(managed_by_matea, 0), created_at, updated_at
+	FROM agents`
+	if _, err := tx.Exec(copySQL); err != nil {
+		return fmt.Errorf("copy agents into agents_new: %w", err)
+	}
+
+	var afterCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM agents_new`).Scan(&afterCount); err != nil {
+		return fmt.Errorf("count agents_new: %w", err)
+	}
+	if afterCount != beforeCount {
+		return fmt.Errorf("agents migration row count mismatch: before=%d after=%d", beforeCount, afterCount)
+	}
+
+	if _, err := tx.Exec(`DROP TABLE agents`); err != nil {
+		return fmt.Errorf("drop legacy agents table: %w", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE agents_new RENAME TO agents`); err != nil {
+		return fmt.Errorf("rename agents_new to agents: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_gitea_username_nonempty ON agents(gitea_username) WHERE gitea_username != ''`); err != nil {
+		return fmt.Errorf("create partial unique index on agents: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit agents migration: %w", err)
+	}
+
+	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		return fmt.Errorf("re-enable foreign keys after agents migration: %w", err)
+	}
+
+	// Verify foreign key integrity across all referencing tables.
+	rows, err := db.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("foreign_key_check after agents migration: %w", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return fmt.Errorf("foreign_key_check failed after agents migration")
+	}
+	return rows.Err()
 }
 
 // migrateBackendIdentifiers rewrites legacy coding-backend identifiers to

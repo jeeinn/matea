@@ -35,7 +35,9 @@ func (r *Registry) LoadFromDB(db *store.DB) error {
 	for _, a := range agents {
 		if a.Status == "active" {
 			r.agents[a.ID] = a
-			r.byUser[a.GiteaUsername] = a
+			if a.GiteaUsername != "" {
+				r.byUser[a.GiteaUsername] = a
+			}
 		}
 	}
 
@@ -52,6 +54,9 @@ func (r *Registry) GetByID(id int64) *store.Agent {
 
 // GetByGiteaUsername returns an agent by their Gitea username.
 func (r *Registry) GetByGiteaUsername(username string) *store.Agent {
+	if username == "" {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.byUser[username]
@@ -75,15 +80,26 @@ func (r *Registry) GiteaUsernamesByRole(role string) []string {
 
 // Refresh reloads a single agent into the registry.
 func (r *Registry) Refresh(agent *store.Agent) {
+	if agent == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// 清理该 Agent 之前绑定过的旧 GiteaUsername 键（包括就地修改指针或解绑/停用的场景）
+	for uname, existing := range r.byUser {
+		if existing != nil && existing.ID == agent.ID && (uname != agent.GiteaUsername || agent.Status != "active") {
+			delete(r.byUser, uname)
+		}
+	}
+
 	if agent.Status == "active" {
 		r.agents[agent.ID] = agent
-		r.byUser[agent.GiteaUsername] = agent
+		if agent.GiteaUsername != "" {
+			r.byUser[agent.GiteaUsername] = agent
+		}
 	} else {
 		delete(r.agents, agent.ID)
-		delete(r.byUser, agent.GiteaUsername)
 	}
 }
 
@@ -92,7 +108,14 @@ func (r *Registry) Remove(id int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if a, ok := r.agents[id]; ok {
-		delete(r.byUser, a.GiteaUsername)
+		if a != nil && a.GiteaUsername != "" {
+			delete(r.byUser, a.GiteaUsername)
+		}
 		delete(r.agents, id)
+	}
+	for uname, existing := range r.byUser {
+		if existing != nil && existing.ID == id {
+			delete(r.byUser, uname)
+		}
 	}
 }

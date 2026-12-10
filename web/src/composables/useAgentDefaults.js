@@ -98,6 +98,7 @@ export function useAgentDefaults() {
   const providers = ref({})
   const backends = ref([])
   const backendDefault = ref('builtin')
+  const giteaConfigured = ref(false)
   const agentDefaults = ref({
     provider: 'deepseek',
     model: 'deepseek-v4-flash',
@@ -114,6 +115,9 @@ export function useAgentDefaults() {
     try {
       const data = await api.get('/config')
       providers.value = normalizeProviders(data?.['llm.providers'])
+      giteaConfigured.value = Boolean(
+        (data?.['gitea.url'] || '').trim() && (data?.['gitea.admin_token'] || '').trim()
+      )
       const keys = Object.keys(providers.value)
       const resolvedProvider = resolveDefaultProvider(data, keys)
 
@@ -137,6 +141,7 @@ export function useAgentDefaults() {
       backendDefault.value = data?._meta?.backends_default || 'builtin'
     } catch {
       providers.value = {}
+      giteaConfigured.value = false
       backends.value = [{ name: 'builtin', type: 'builtin' }]
       backendDefault.value = 'builtin'
     }
@@ -186,6 +191,7 @@ export function useAgentDefaults() {
     providerNames,
     backends,
     backendDefault,
+    giteaConfigured,
     agentDefaults,
     loopDefaults,
     loadAgentConfig,

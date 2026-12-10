@@ -73,7 +73,12 @@ func (m *Manager) ListRepos() ([]gitea.RepoItem, error) {
 }
 
 // AddCollaboratorToRepos adds the agent user as a collaborator to the specified repos.
+// When username is empty (workbench-only agent), this is a safe no-op returning nil.
 func (m *Manager) AddCollaboratorToRepos(username string, repos []string) []string {
+	username = strings.TrimSpace(username)
+	if username == "" || len(repos) == 0 {
+		return nil
+	}
 	var errors []string
 	for _, repo := range repos {
 		parts := splitRepo(repo)
@@ -169,11 +174,15 @@ func (m *Manager) EnsureGiteaAccount(username, currentToken string, takeOver boo
 	return tokenResp.SHA1, true, nil
 }
 
-// CreateAgent registers a new agent with Gitea account and stores it in DB.
+// CreateAgent registers a new agent with an optional Gitea account and stores it in DB.
+// When GiteaUsername is empty, Gitea provisioning is skipped (pure workbench agent).
 func (m *Manager) CreateAgent(req CreateAgentRequest) (*store.Agent, error) {
+	req.GiteaUsername = strings.TrimSpace(req.GiteaUsername)
 	var token string
 	managed := false
-	if m.cfg != nil && m.cfg.AutoProvision {
+	if req.GiteaUsername == "" {
+		log.Printf("[INFO] Creating workbench-only agent %q without Gitea account binding", req.Name)
+	} else if m.cfg != nil && m.cfg.AutoProvision {
 		t, md, err := m.EnsureGiteaAccount(req.GiteaUsername, "", req.TakeOverGiteaUser)
 		if err != nil {
 			return nil, err
@@ -221,11 +230,18 @@ func (m *Manager) CreateAgent(req CreateAgentRequest) (*store.Agent, error) {
 	return agent, nil
 }
 
-// UpdateAgent updates an agent's configuration and ensures its Gitea account exists.
+// UpdateAgent updates an agent's configuration and ensures its Gitea account exists
+// when a non-empty GiteaUsername is configured. Supports binding or unbinding
+// GiteaUsername on existing agents.
 // takeOver is passed through to EnsureGiteaAccount for the case where the
 // configured Gitea user exists but is not yet Matea-managed.
 func (m *Manager) UpdateAgent(agent *store.Agent, takeOver bool) error {
-	if m.cfg != nil && m.cfg.AutoProvision {
+	agent.GiteaUsername = strings.TrimSpace(agent.GiteaUsername)
+	if agent.GiteaUsername == "" {
+		// 纯工作台模式 / 解除 Gitea 绑定：跳过 Gitea 账号同步并清理陈旧凭据
+		agent.GiteaToken = ""
+		agent.ManagedByMatea = false
+	} else if m.cfg != nil && m.cfg.AutoProvision {
 		token, _, err := m.EnsureGiteaAccount(agent.GiteaUsername, agent.GiteaToken, takeOver)
 		if err != nil {
 			return err

@@ -1,8 +1,10 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -133,7 +135,11 @@ func (db *DB) GetAgent(id int64) (*Agent, error) {
 }
 
 // GetAgentByGiteaUsername returns an agent by their Gitea username.
+// Empty username never matches unbound workbench agents.
 func (db *DB) GetAgentByGiteaUsername(username string) (*Agent, error) {
+	if strings.TrimSpace(username) == "" {
+		return nil, fmt.Errorf("get agent by username: %w", sql.ErrNoRows)
+	}
 	a, err := scanAgent(db.QueryRow(`SELECT `+agentSelectCols+` FROM agents WHERE gitea_username = ?`, username))
 	if err != nil {
 		return nil, fmt.Errorf("get agent by username: %w", err)
@@ -186,12 +192,12 @@ func (db *DB) UpdateAgent(a *Agent) error {
 		a.Backend = "builtin"
 	}
 
-	_, err := db.Exec(`UPDATE agents SET name=?, provider=?, model=?,
+	_, err := db.Exec(`UPDATE agents SET name=?, gitea_username=?, provider=?, model=?,
 		max_output_tokens=?, max_input_tokens=?, temperature=?, timeout=?,
 		system_prompt=?, user_template=?, loop_config=?, repos=?, role=?, status=?,
 		avatar_url=?, gitea_token=?, backend=?, backend_options=?, tool_pack=?, mcp_servers=?, managed_by_matea=?, updated_at=CURRENT_TIMESTAMP
 		WHERE id=?`,
-		a.Name, a.Provider, a.Model,
+		a.Name, a.GiteaUsername, a.Provider, a.Model,
 		a.MaxOutputTokens, a.MaxInputTokens, a.Temperature, a.Timeout,
 		a.SystemPrompt, a.UserTemplate, loopConfigJSON, reposJSON, a.Role, a.Status,
 		a.AvatarURL, a.GiteaToken, a.Backend, backendOptionsJSON, a.ToolPack, mcpServersJSON, boolToInt(a.ManagedByMatea), a.ID)
