@@ -337,6 +337,16 @@ func (db *DB) ListTasksByAgentID(agentID int64, limit int) ([]*Task, error) {
 	return scanTasks(rows)
 }
 
+// ListTasksByMissionID returns tasks belonging to a specific Mission (newest first).
+func (db *DB) ListTasksByMissionID(missionID int64) ([]*Task, error) {
+	rows, err := db.Query(fmt.Sprintf(`SELECT %s FROM tasks WHERE mission_id = ? ORDER BY created_at DESC, id DESC`, taskColumns), missionID)
+	if err != nil {
+		return nil, fmt.Errorf("list tasks by mission: %w", err)
+	}
+	defer rows.Close()
+	return scanTasks(rows)
+}
+
 // HasPendingOrRunningTask checks if there is a pending or running task for the given repo and issue.
 func (db *DB) HasPendingOrRunningTask(repo string, issueID int) (bool, error) {
 	var count int

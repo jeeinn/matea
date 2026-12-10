@@ -36,6 +36,16 @@ const routes = [
         component: () => import('../views/Dashboard.vue')
       },
       {
+        path: 'projects',
+        name: 'Projects',
+        component: () => import('../views/Projects.vue')
+      },
+      {
+        path: 'missions/:id',
+        name: 'MissionDetail',
+        component: () => import('../views/MissionDetail.vue')
+      },
+      {
         path: 'agents',
         name: 'Agents',
         component: () => import('../views/Agents.vue')

@@ -2,7 +2,7 @@
   <el-container class="layout-container">
     <el-aside width="200px" class="aside">
       <div class="logo">
-        <h3>Agent Gateway</h3>
+        <h3>Matea Workbench</h3>
       </div>
       <el-menu
         :default-active="activeMenu"
@@ -13,7 +13,15 @@
       >
         <el-menu-item index="/">
           <el-icon><Monitor /></el-icon>
-          <span>仪表盘</span>
+          <span>Mission 看板</span>
+        </el-menu-item>
+        <el-menu-item index="/projects">
+          <el-icon><FolderOpened /></el-icon>
+          <span>项目管理</span>
+        </el-menu-item>
+        <el-menu-item index="/agents">
+          <el-icon><User /></el-icon>
+          <span>Agent 管理</span>
         </el-menu-item>
         <el-menu-item index="/tasks">
           <el-icon><List /></el-icon>
@@ -21,15 +29,11 @@
         </el-menu-item>
         <el-menu-item index="/workflows">
           <el-icon><Link /></el-icon>
-          <span>工作流</span>
+          <span>单仓工作流</span>
         </el-menu-item>
         <el-menu-item index="/logs">
           <el-icon><Document /></el-icon>
           <span>审计日志</span>
-        </el-menu-item>
-        <el-menu-item index="/agents">
-          <el-icon><User /></el-icon>
-          <span>Agent 管理</span>
         </el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/users">
           <el-icon><UserFilled /></el-icon>
@@ -96,7 +100,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import api from '../api'
-import { Monitor, User, List, Link, UserFilled, Tools, Document } from '@element-plus/icons-vue'
+import { Monitor, User, List, Link, UserFilled, Tools, Document, FolderOpened } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()

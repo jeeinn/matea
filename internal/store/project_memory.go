@@ -262,6 +262,36 @@ func (db *DB) GetActiveProjectMemory(projectID int64, pageKey string) (*ProjectM
 	return m, nil
 }
 
+// ListActiveProjectMemories 列出某项目当前现行有效（valid_to IS NULL）的共享记忆，供共享记忆 Wiki 页面浏览。
+func (db *DB) ListActiveProjectMemories(projectID int64, tier string, includeStale bool) ([]*ProjectMemory, error) {
+	where := `project_id = ? AND valid_to IS NULL`
+	args := []any{projectID}
+	if includeStale {
+		where += ` AND status IN ('active', 'stale')`
+	} else {
+		where += ` AND status = 'active'`
+	}
+	if tier != "" {
+		where += ` AND tier = ?`
+		args = append(args, tier)
+	}
+	rows, err := db.Query(fmt.Sprintf(`SELECT %s FROM project_memories WHERE %s ORDER BY pinned DESC, confidence DESC, updated_at DESC`, projectMemoryColumns, where), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list active project memories: %w", err)
+	}
+	defer rows.Close()
+
+	var list []*ProjectMemory
+	for rows.Next() {
+		m, err := scanProjectMemory(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("scan project memory: %w", err)
+		}
+		list = append(list, m)
+	}
+	return list, rows.Err()
+}
+
 // GetProjectMemoryHistory 返回指定 page_key 的完整版本演进链（从新到旧）。
 func (db *DB) GetProjectMemoryHistory(projectID int64, pageKey string) ([]*ProjectMemory, error) {
 	rows, err := db.Query(fmt.Sprintf(`SELECT %s FROM project_memories WHERE project_id = ? AND page_key = ? ORDER BY version DESC`, projectMemoryColumns),

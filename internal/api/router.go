@@ -22,6 +22,7 @@ type Handler struct {
 	cfgManager     *config.ConfigManager
 	onConfigChange func(cfg *config.Config)
 	issueCtrl      IssueController
+	missionCtrl    MissionController
 	setupTokens    *SetupTokenManager
 }
 
@@ -49,6 +50,11 @@ func NewHandler(db *store.DB, manager *agents.Manager, cfg *config.Config, jwtMa
 // SetIssueController wires dispatcher cancel/reset into task/session APIs.
 func (h *Handler) SetIssueController(c IssueController) {
 	h.issueCtrl = c
+}
+
+// SetMissionController wires dispatcher Mission execution into workbench APIs.
+func (h *Handler) SetMissionController(c MissionController) {
+	h.missionCtrl = c
 }
 
 // SetSetupTokenManager wires the first-run setup token (C-2). Called by main
@@ -140,6 +146,33 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/workflow-policies/{repo...}", h.authorizeWrap(h.getWorkflowPolicy))
 	mux.HandleFunc("PUT /api/workflow-policies/{repo...}", h.authorizeWrap(h.upsertWorkflowPolicy))
 	mux.HandleFunc("DELETE /api/workflow-policies/{repo...}", h.authorizeWrap(h.deleteWorkflowPolicy))
+
+	// Workbench P0 endpoints: VCS Providers, Multi-repo Projects, Shared Memory Wiki, Missions
+	mux.HandleFunc("GET /api/vcs-providers", h.authorizeWrap(h.listVCSProviders))
+	mux.HandleFunc("POST /api/vcs-providers", h.authorizeWrap(h.createVCSProvider))
+	mux.HandleFunc("DELETE /api/vcs-providers/{id}", h.authorizeWrap(h.deleteVCSProvider))
+
+	mux.HandleFunc("GET /api/projects", h.authorizeWrap(h.listProjects))
+	mux.HandleFunc("POST /api/projects", h.authorizeWrap(h.createProject))
+	mux.HandleFunc("GET /api/projects/{id}", h.authorizeWrap(h.getProject))
+	mux.HandleFunc("PUT /api/projects/{id}", h.authorizeWrap(h.updateProject))
+	mux.HandleFunc("DELETE /api/projects/{id}", h.authorizeWrap(h.deleteProject))
+	mux.HandleFunc("PUT /api/projects/{id}/repos", h.authorizeWrap(h.setProjectRepos))
+
+	mux.HandleFunc("GET /api/projects/{id}/memories", h.authorizeWrap(h.listProjectMemories))
+	mux.HandleFunc("POST /api/projects/{id}/memories", h.authorizeWrap(h.upsertProjectMemory))
+	mux.HandleFunc("GET /api/projects/{id}/memories/search", h.authorizeWrap(h.searchProjectMemories))
+	mux.HandleFunc("GET /api/projects/{id}/memories/history", h.authorizeWrap(h.getProjectMemoryHistory))
+	mux.HandleFunc("POST /api/projects/{id}/memories/{memId}/confirm", h.authorizeWrap(h.confirmProjectMemory))
+	mux.HandleFunc("POST /api/projects/{id}/memories/{memId}/status", h.authorizeWrap(h.updateProjectMemoryStatus))
+
+	mux.HandleFunc("GET /api/missions", h.authorizeWrap(h.listMissions))
+	mux.HandleFunc("POST /api/missions", h.authorizeWrap(h.createMission))
+	mux.HandleFunc("GET /api/missions/{id}", h.authorizeWrap(h.getMission))
+	mux.HandleFunc("POST /api/missions/{id}/start", h.authorizeWrap(h.startMission))
+	mux.HandleFunc("POST /api/missions/{id}/approve", h.authorizeWrap(h.approveMission))
+	mux.HandleFunc("POST /api/missions/{id}/documents", h.authorizeWrap(h.saveMissionDocument))
+	mux.HandleFunc("GET /api/missions/{id}/documents/versions", h.authorizeWrap(h.listMissionDocumentVersions))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

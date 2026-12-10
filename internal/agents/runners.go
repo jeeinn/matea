@@ -387,7 +387,7 @@ func (f *RunnerFactory) resolveTimeout(agentTimeout string) string {
 //   - analyze tasks → "analyze-readonly"
 func (f *RunnerFactory) resolveToolPack(taskType string) string {
 	switch taskType {
-	case "analyze_issue", "trigger", "review_pr", "reply_comment":
+	case "analyze_issue", "trigger", "review_pr", "reply_comment", "mission_analyze":
 		return "analyze-readonly"
 	default:
 		return "coder-default"
@@ -401,6 +401,8 @@ func (f *RunnerFactory) GetRunner(taskType string) Runner {
 		return NewReviewRunner(f)
 	case "reply_comment":
 		return NewInteractionRunner(f)
+	case "mission_analyze":
+		return NewMissionAnalyzeRunner(f)
 	case "analyze_issue", "trigger":
 		return NewAnalyzeRunner(f)
 	case "solve_issue", "solve_comment":

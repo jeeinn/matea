@@ -1,6 +1,5 @@
 <template>
   <div class="dashboard">
-    <!-- C-22: disk space warning banner -->
     <el-alert
       v-if="diskWarning"
       :title="diskWarning"
@@ -10,158 +9,199 @@
       class="disk-warning"
     />
 
-    <!-- 新用户引导 (C-10): shown until the first Agent exists, or whenever
-         Gitea/LLM 配置仍不完整 -->
+    <!-- 新用户引导 -->
     <el-card v-if="agents.length === 0 || setupStore.setupRequired" class="welcome-card" shadow="hover">
       <div class="welcome-content">
-        <h2>👋 欢迎使用 Matea</h2>
-        <p class="welcome-desc">按照以下步骤快速开始使用</p>
+        <h2>欢迎使用 Matea 工作台</h2>
+        <p class="welcome-desc">配置好 LLM / VCS 与 Agent 后，即可在下方创建跨仓或通用 Mission</p>
         <el-steps :active="welcomeStep" direction="vertical" class="welcome-steps">
-          <el-step title="配置 Gitea 连接" description="在系统配置中填写 Gitea 地址和管理员 Token；Webhook Secret 已在初始化时自动生成，可在系统配置中查看">
-            <template #icon>
-              <el-icon><Setting /></el-icon>
-            </template>
+          <el-step title="完成系统配置" description="填写 LLM Provider 与 Gitea/VCS 连接信息">
             <template #extra>
               <el-button size="small" type="primary" @click="router.push('/config')">去配置</el-button>
             </template>
           </el-step>
-          <el-step title="创建第一个 Agent" description="选择内置模板快速创建，或自定义配置">
-            <template #icon>
-              <el-icon><User /></el-icon>
-            </template>
+          <el-step title="创建第一个 Agent" description="创建架构师/分析/研发或通用自定义 Agent">
             <template #extra>
               <el-button size="small" type="primary" @click="router.push('/agents')">去创建</el-button>
             </template>
           </el-step>
-          <el-step title="Assign Agent 触发" description="在 Issue/PR 上 Assign Agent 即可触发工作流">
-            <template #icon>
-              <el-icon><Promotion /></el-icon>
+          <el-step title="创建 Project 与 Mission" description="配置多仓项目与共享记忆，在 Dash 发起并监测任务">
+            <template #extra>
+              <el-button size="small" type="primary" @click="router.push('/projects')">去配置项目</el-button>
             </template>
           </el-step>
         </el-steps>
       </div>
     </el-card>
 
-    <el-row :gutter="20">
+    <!-- 顶部轻量状态条 -->
+    <el-row :gutter="16" class="stat-strip">
       <el-col :span="6">
         <el-card shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span>Agent 数量</span>
-              <el-icon><User /></el-icon>
-            </div>
-          </template>
-          <div class="stat-value">{{ stats.total_agents || 0 }}</div>
+          <div class="mini-stat">
+            <span class="mini-label">进行中 Mission</span>
+            <span class="mini-value primary">{{ runningMissionCount }}</span>
+          </div>
         </el-card>
       </el-col>
-
       <el-col :span="6">
         <el-card shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span>任务总数</span>
-              <el-icon><List /></el-icon>
-            </div>
-          </template>
-          <div class="stat-value">{{ stats.total_tasks || 0 }}</div>
+          <div class="mini-stat">
+            <span class="mini-label">待人工审批</span>
+            <span class="mini-value warning">{{ waitingApprovalCount }}</span>
+          </div>
         </el-card>
       </el-col>
-
       <el-col :span="6">
         <el-card shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span>待处理</span>
-              <el-icon><Clock /></el-icon>
-            </div>
-          </template>
-          <div class="stat-value pending">{{ pendingCount }}</div>
+          <div class="mini-stat">
+            <span class="mini-label">异常阻塞</span>
+            <span class="mini-value danger">{{ blockedMissionCount }}</span>
+          </div>
         </el-card>
       </el-col>
-
       <el-col :span="6">
         <el-card shadow="hover">
-          <template #header>
-            <div class="card-header">
-              <span>成功率</span>
-              <el-icon><CircleCheck /></el-icon>
-            </div>
-          </template>
-          <div class="stat-value success">{{ successRate }}%</div>
+          <div class="mini-stat">
+            <span class="mini-label">活跃 Agent / 项目</span>
+            <span class="mini-value">{{ stats.total_agents || 0 }} / {{ projects.length }}</span>
+          </div>
         </el-card>
       </el-col>
     </el-row>
 
+    <!-- Mission 监控卡片面板 -->
+    <el-card class="mt-20">
+      <template #header>
+        <div class="card-header">
+          <div class="header-title">
+            <span>Mission 监控看板</span>
+            <el-select v-model="filterProjectId" placeholder="全部项目" clearable size="small" style="width: 180px" @change="loadMissions">
+              <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
+            </el-select>
+            <el-select v-model="filterStatus" placeholder="全部状态" clearable size="small" style="width: 140px" @change="loadMissions">
+              <el-option v-for="(meta, key) in missionStatusMeta" :key="key" :label="meta.label" :value="key" />
+            </el-select>
+          </div>
+          <div class="header-actions">
+            <el-button size="small" @click="loadMissions">刷新</el-button>
+            <el-button size="small" @click="router.push('/projects')">项目管理</el-button>
+            <el-button size="small" type="primary" @click="openCreateMission">新建 Mission</el-button>
+          </div>
+        </div>
+      </template>
+
+      <div v-if="missions.length === 0" class="empty-missions">
+        <el-empty description="暂无 Mission，先创建一个跨仓或通用任务开始协作">
+          <el-button type="primary" @click="openCreateMission">新建 Mission</el-button>
+        </el-empty>
+      </div>
+
+      <el-row v-else :gutter="16">
+        <el-col v-for="m in missions" :key="m.id" :xs="24" :sm="12" :lg="8" class="mission-col">
+          <el-card shadow="hover" class="mission-card" @click="router.push(`/missions/${m.id}`)">
+            <div class="mission-card-top">
+              <span class="mission-id">#{{ m.id }}</span>
+              <el-tag :type="statusMeta(m.status).type" size="small" effect="dark">
+                {{ statusMeta(m.status).label }}
+              </el-tag>
+            </div>
+            <h3 class="mission-title">{{ m.title }}</h3>
+            <div class="mission-meta">
+              <el-tag size="small" type="info">{{ m.project_name || `Project #${m.project_id}` }}</el-tag>
+              <el-tag v-if="m.current_node_key" size="small" effect="plain">阶段: {{ m.current_node_key }}</el-tag>
+              <el-tag v-if="m.difficulty" size="small" type="warning" effect="plain">难度 {{ m.difficulty }}</el-tag>
+            </div>
+            <div class="mission-footer">
+              <span>{{ m.repo_count || 0 }} 个仓库 · {{ m.doc_count || 0 }} 份文档</span>
+              <span class="mission-time">{{ formatDate(m.updated_at) }}</span>
+            </div>
+          </el-card>
+        </el-col>
+      </el-row>
+    </el-card>
+
+    <!-- 最近单仓任务与健康状态 -->
     <el-row :gutter="20" class="mt-20">
-      <el-col :span="12">
+      <el-col :span="14">
         <el-card>
           <template #header>
             <div class="card-header">
-              <span>最近任务</span>
+              <span>最近执行任务</span>
               <el-button type="primary" link @click="router.push('/tasks')">查看全部 →</el-button>
             </div>
           </template>
-          <el-table :data="recentTasks" style="width: 100%">
+          <el-table :data="recentTasks" size="small" style="width: 100%">
             <el-table-column prop="id" label="ID" width="60" />
-            <el-table-column prop="task_type" label="类型" width="120">
+            <el-table-column prop="task_type" label="类型" width="130">
               <template #default="{ row }">
                 <el-tag size="small" type="info">{{ row.task_type }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="repo" label="仓库" />
-            <el-table-column prop="status" label="状态" width="100">
+            <el-table-column label="目标">
               <template #default="{ row }">
-                <el-tag :type="getStatusType(row.status)" size="small">{{ statusLabels[row.status] || row.status }}</el-tag>
+                <span v-if="row.mission_id">Mission #{{ row.mission_id }}</span>
+                <span v-else>{{ row.repo || '-' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="status" label="状态" width="90">
+              <template #default="{ row }">
+                <el-tag :type="getTaskStatusType(row.status)" size="small">{{ taskStatusLabels[row.status] || row.status }}</el-tag>
               </template>
             </el-table-column>
           </el-table>
         </el-card>
       </el-col>
-
-      <el-col :span="12">
-        <el-card>
-          <template #header>
-            <div class="card-header">
-              <span>Agent 列表</span>
-              <el-button type="primary" link @click="router.push('/agents')">查看全部 →</el-button>
-            </div>
-          </template>
-          <el-table :data="agents" style="width: 100%">
-            <el-table-column prop="id" label="ID" width="60" />
-            <el-table-column label="名称">
-              <template #default="{ row }">
-                <el-link type="primary" @click="router.push(`/agents/${row.id}`)">{{ row.name }}</el-link>
-              </template>
-            </el-table-column>
-            <el-table-column prop="provider" label="Provider" width="100" />
-            <el-table-column prop="model" label="模型" />
-            <el-table-column prop="status" label="状态" width="80">
-              <template #default="{ row }">
-                <el-tag :type="row.status === 'active' ? 'success' : 'info'" size="small">{{ row.status === 'active' ? '活跃' : '禁用' }}</el-tag>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-card>
-      </el-col>
-    </el-row>
-
-    <!-- C-18/C-19/C-22: aggregate dependency health -->
-    <el-row :gutter="20" class="mt-20" v-if="healthSummary">
-      <el-col :span="24">
+      <el-col :span="10" v-if="healthSummary">
         <el-card shadow="hover">
           <HealthStatus :summary="healthSummary" />
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- 新建 Mission 弹窗 -->
+    <el-dialog v-model="showCreateDialog" title="新建 Mission" width="640px">
+      <el-form :model="newMission" label-width="100px">
+        <el-form-item label="Mission 标题" required>
+          <el-input v-model="newMission.title" placeholder="例如：用户中心 OIDC 登录改版（前后端联调）" />
+        </el-form-item>
+        <el-form-item label="所属 Project" required>
+          <el-select v-model="newMission.project_id" placeholder="选择项目（可先在项目管理中创建）" style="width: 100%">
+            <el-option v-for="p in projects" :key="p.id" :label="`${p.name} (${p.repos?.length || 0} 仓)`" :value="p.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="预估难度">
+          <el-radio-group v-model="newMission.difficulty">
+            <el-radio-button label="">自动/未定</el-radio-button>
+            <el-radio-button label="S">S</el-radio-button>
+            <el-radio-button label="M">M</el-radio-button>
+            <el-radio-button label="L">L</el-radio-button>
+            <el-radio-button label="XL">XL</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="初始需求文档">
+          <el-input
+            v-model="newMission.prd_content"
+            type="textarea"
+            :rows="7"
+            placeholder="粘贴 PRD / 需求背景 / 验收标准（Markdown），也可留空后由架构师起草"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="showCreateDialog = false">取消</el-button>
+        <el-button type="primary" :loading="creating" @click="submitCreateMission">创建并进入</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import api, { getHealthSummary } from '../api'
 import { useSetupStore } from '../stores/setup'
-import { User, List, Clock, CircleCheck, Setting, Promotion } from '@element-plus/icons-vue'
 import HealthStatus from './HealthStatus.vue'
 
 const router = useRouter()
@@ -170,119 +210,222 @@ const setupStore = useSetupStore()
 const stats = ref({})
 const agents = ref([])
 const recentTasks = ref([])
+const projects = ref([])
+const missions = ref([])
+const healthSummary = ref(null)
 
-const pendingCount = computed(() => {
-  return recentTasks.value.filter(t => t.status === 'pending').length
+const filterProjectId = ref(null)
+const filterStatus = ref('')
+const showCreateDialog = ref(false)
+const creating = ref(false)
+const newMission = ref({
+  title: '',
+  project_id: null,
+  difficulty: '',
+  prd_content: ''
 })
 
-const successRate = computed(() => {
-  const total = recentTasks.value.length
-  if (total === 0) return 0
-  const success = recentTasks.value.filter(t => t.status === 'success').length
-  return Math.round((success / total) * 100)
-})
+const missionStatusMeta = {
+  draft: { label: '草稿', type: 'info' },
+  running: { label: '执行中', type: 'primary' },
+  waiting_approval: { label: '待人工审批', type: 'warning' },
+  blocked: { label: '已阻塞', type: 'danger' },
+  completed: { label: '已完成', type: 'success' },
+  failed: { label: '失败', type: 'danger' },
+  canceled: { label: '已取消', type: 'info' }
+}
+
+const statusMeta = (s) => missionStatusMeta[s] || { label: s || '未知', type: 'info' }
+
+const runningMissionCount = computed(() => missions.value.filter(m => m.status === 'running').length)
+const waitingApprovalCount = computed(() => missions.value.filter(m => m.status === 'waiting_approval').length)
+const blockedMissionCount = computed(() => missions.value.filter(m => m.status === 'blocked' || m.status === 'failed').length)
 
 const welcomeStep = computed(() => {
-  // C-10: reflect real progress — Gitea/LLM unfinished → step 0; configured
-  // but no Agent yet → step 1; otherwise the guide is effectively done.
   if (setupStore.setupRequired) return 0
   if (agents.value.length === 0) return 1
+  if (projects.value.length === 0) return 2
   return 3
 })
 
-const statusLabels = { pending: '待处理', running: '运行中', success: '成功', partial: '部分完成', failed: '失败' }
-
-const getStatusType = (status) => {
-  const types = { pending: 'warning', running: 'info', success: 'success', partial: 'warning', failed: 'danger' }
-  return types[status] || 'info'
-}
-
-// C-22: fetch health summary to drive the disk warning banner (best-effort).
-const healthSummary = ref(null)
 const diskWarning = computed(() => {
   const d = healthSummary.value?.components?.disk
-  if (d && d.status === 'degraded') return d.message
-  return ''
+  return d && d.status === 'degraded' ? d.message : ''
 })
 
-const loadHealth = async () => {
+const taskStatusLabels = { pending: '待处理', running: '运行中', success: '成功', partial: '部分完成', failed: '失败' }
+const getTaskStatusType = (status) => ({ pending: 'warning', running: 'info', success: 'success', partial: 'warning', failed: 'danger' }[status] || 'info')
+
+const formatDate = (dateStr) => {
+  if (!dateStr) return '-'
+  return new Date(dateStr).toLocaleString('zh-CN')
+}
+
+const loadMissions = async () => {
   try {
-    healthSummary.value = await getHealthSummary()
+    const params = new URLSearchParams()
+    if (filterProjectId.value) params.set('project_id', filterProjectId.value)
+    if (filterStatus.value) params.set('status', filterStatus.value)
+    const q = params.toString() ? `?${params.toString()}` : ''
+    missions.value = (await api.get(`/missions${q}`)) || []
   } catch (e) {
-    // Non-fatal: dashboard still works without the health panel.
+    ElMessage.error(e.message || '加载 Mission 列表失败')
+  }
+}
+
+const openCreateMission = () => {
+  if (projects.value.length === 0) {
+    ElMessage.warning('请先在「项目管理」中创建一个 Project')
+    router.push('/projects')
+    return
+  }
+  newMission.value = {
+    title: '',
+    project_id: projects.value[0]?.id || null,
+    difficulty: '',
+    prd_content: ''
+  }
+  showCreateDialog.value = true
+}
+
+const submitCreateMission = async () => {
+  if (!newMission.value.title.trim() || !newMission.value.project_id) {
+    ElMessage.warning('请填写 Mission 标题并选择 Project')
+    return
+  }
+  creating.value = true
+  try {
+    const created = await api.post('/missions', newMission.value)
+    ElMessage.success('Mission 已创建')
+    showCreateDialog.value = false
+    router.push(`/missions/${created.id}`)
+  } catch (e) {
+    ElMessage.error(e.message || '创建失败')
+  } finally {
+    creating.value = false
   }
 }
 
 onMounted(async () => {
   try {
-    const [statsData, agentsData, tasksData] = await Promise.all([
+    const [statsData, agentsData, tasksData, projectsData] = await Promise.all([
       api.get('/stats'),
       api.get('/agents'),
-      api.get('/tasks?limit=10')
+      api.get('/tasks?limit=8'),
+      api.get('/projects')
     ])
-    stats.value = statsData
-    agents.value = (agentsData || []).slice(0, 10)
+    stats.value = statsData || {}
+    agents.value = agentsData || []
     recentTasks.value = tasksData?.data || []
+    projects.value = projectsData || []
   } catch (error) {
     console.error('Failed to load dashboard data:', error)
   }
-  loadHealth()
+  loadMissions()
+  try {
+    healthSummary.value = await getHealthSummary()
+  } catch {
+    // non-fatal
+  }
 })
 </script>
 
 <style scoped>
 .dashboard {
-  padding: 20px;
+  padding: 10px;
 }
-
 .welcome-card {
-  margin-bottom: 20px;
+  margin-bottom: 16px;
   background: linear-gradient(135deg, #e8f4fd 0%, #f0f9ff 100%);
 }
-
 .welcome-content {
-  padding: 10px 20px;
+  padding: 6px 12px;
 }
-
 .welcome-content h2 {
-  margin: 0 0 8px 0;
-  color: #303133;
+  margin: 0 0 6px 0;
 }
-
 .welcome-desc {
   color: #606266;
-  margin-bottom: 20px;
+  margin-bottom: 14px;
 }
-
 .welcome-steps {
-  max-width: 500px;
+  max-width: 560px;
 }
-
-.card-header {
+.mini-stat {
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
-
-.stat-value {
-  font-size: 36px;
-  font-weight: bold;
-  text-align: center;
+.mini-label {
+  color: #606266;
+  font-size: 13px;
+}
+.mini-value {
+  font-size: 26px;
+  font-weight: 700;
   color: #303133;
 }
-
-.stat-value.pending {
-  color: #e6a23c;
+.mini-value.primary { color: #409eff; }
+.mini-value.warning { color: #e6a23c; }
+.mini-value.danger { color: #f56c6c; }
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-
-.stat-value.success {
-  color: #67c23a;
+.header-title,
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
-
+.mission-col {
+  margin-bottom: 16px;
+}
+.mission-card {
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+.mission-card:hover {
+  transform: translateY(-2px);
+}
+.mission-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.mission-id {
+  font-family: monospace;
+  color: #909399;
+  font-size: 12px;
+}
+.mission-title {
+  margin: 0 0 10px 0;
+  font-size: 15px;
+  line-height: 1.4;
+  color: #303133;
+}
+.mission-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.mission-footer {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #909399;
+  border-top: 1px solid #f0f2f5;
+  padding-top: 8px;
+}
 .mt-20 {
-  margin-top: 20px;
+  margin-top: 16px;
 }
 .disk-warning {
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 </style>

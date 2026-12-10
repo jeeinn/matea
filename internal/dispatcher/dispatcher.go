@@ -80,6 +80,8 @@ func NewDispatcher(
 		sandboxCfg,
 		mcpCfg,
 	)
+	// 注册独立 Mission 文档写回通道（P0 写回分流，不影响既有 Gitea 写回）
+	executor.RegisterOutputSink(store.OutputSinkMissionDoc, NewMissionDocSink(db))
 
 	d := &Dispatcher{
 		queue:    queue,

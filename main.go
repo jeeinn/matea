@@ -256,6 +256,7 @@ func main() {
 		log.Printf("[INFO] LLM registry, Gitea client, workflow policy, and deliver config reloaded")
 	})
 	apiHandler.SetIssueController(d)
+	apiHandler.SetMissionController(d)
 	if setupTokens != nil {
 		apiHandler.SetSetupTokenManager(setupTokens)
 	}
