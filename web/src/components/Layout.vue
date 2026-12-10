@@ -118,12 +118,11 @@ const setupRequired = computed(() => !!setupStatus.value?.setup_required)
 const setupDescription = computed(() => {
   const missing = setupStatus.value?.missing || []
   if (!missing.length) {
-    return '请在系统配置中填写 Gitea 与 LLM 信息后再接收 Webhook。'
+    return '请在系统配置中填写 LLM 信息后再运行 Agent 任务。'
   }
   const parts = []
-  if (!setupStatus.value?.gitea_ok) parts.push('Gitea（URL / Token / Webhook Secret）')
   if (!setupStatus.value?.llm_ok) parts.push('LLM（Providers / 默认模型）')
-  return `仍缺少：${parts.join('、') || missing.join(', ')}。配置完成前任务与 Webhook 可能无法正常工作。`
+  return `仍缺少：${parts.join('、') || missing.join(', ')}。配置完成前 Agent 任务可能无法正常工作。`
 })
 
 const loadSetupStatus = async () => {

@@ -25,8 +25,9 @@ type SetupStatus struct {
 	LLMOK         bool     `json:"llm_ok"`
 }
 
-// CheckSetup detects incomplete Gitea URL/token/secret or LLM providers/defaults.
-// Gateway can still start; callers use this for Web UI banners / API guidance.
+// CheckSetup detects whether essential LLM settings are incomplete.
+// Matea 工作台以 LLM 为唯一必需前置；Gitea / GitHub 等 VCS 托管提供方为可选项，
+// 可在进入工作台后再于「项目管理」或「系统配置」中按需配置（GiteaOK 仍如实反映连接配置状态）。
 func CheckSetup(cfg *Config) SetupStatus {
 	if cfg == nil {
 		return SetupStatus{
@@ -35,24 +36,10 @@ func CheckSetup(cfg *Config) SetupStatus {
 		}
 	}
 
-	var missing []string
+	giteaOK := strings.TrimSpace(cfg.Gitea.URL) != "" && strings.TrimSpace(cfg.Gitea.AdminToken) != ""
 
-	if strings.TrimSpace(cfg.Gitea.URL) == "" {
-		missing = append(missing, "gitea.url")
-	}
-	if strings.TrimSpace(cfg.Gitea.AdminToken) == "" {
-		missing = append(missing, "gitea.admin_token")
-	}
-	// C-6 (Phase 2.5): gitea.webhook_secret is NOT required for setup — when
-	// absent it is auto-generated (32-byte hex) at setup completion or on first
-	// webhook-ingress use. Blocking first-run on a secret the user never typed
-	// violates "能自动的绝不手动".
-
-	giteaOK := len(missing) == 0
-
-	llmMissing := checkLLMSetup(cfg)
-	missing = append(missing, llmMissing...)
-	llmOK := len(llmMissing) == 0
+	missing := checkLLMSetup(cfg)
+	llmOK := len(missing) == 0
 
 	return SetupStatus{
 		SetupRequired: len(missing) > 0,

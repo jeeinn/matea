@@ -203,11 +203,27 @@ func TestCheckSetupIncomplete(t *testing.T) {
 	assert.True(t, st.SetupRequired)
 	assert.False(t, st.GiteaOK)
 	assert.False(t, st.LLMOK)
-	assert.Contains(t, st.Missing, "gitea.url")
-	assert.Contains(t, st.Missing, "gitea.admin_token")
-	// C-6: webhook_secret is optional (auto-generated) — never blocks setup.
+	// 工作台模式下仅 LLM 为首启必需项；Gitea 为可选配置，不阻塞初始化。
+	assert.NotContains(t, st.Missing, "gitea.url")
+	assert.NotContains(t, st.Missing, "gitea.admin_token")
 	assert.NotContains(t, st.Missing, "gitea.webhook_secret")
 	assert.Contains(t, st.Missing, "llm.providers")
+}
+
+func TestCheckSetupCompleteWithoutGitea(t *testing.T) {
+	cfg := &Config{
+		LLM: LLMConfig{
+			Providers: map[string]ProviderConfig{
+				"ollama": {BaseURL: "http://127.0.0.1:11434/v1"},
+			},
+			Defaults: LLMDefaultsConfig{Provider: "ollama", Model: "qwen3"},
+		},
+	}
+	st := CheckSetup(cfg)
+	assert.False(t, st.SetupRequired)
+	assert.False(t, st.GiteaOK)
+	assert.True(t, st.LLMOK)
+	assert.Empty(t, st.Missing)
 }
 
 func TestCheckSetupComplete(t *testing.T) {

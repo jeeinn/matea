@@ -170,14 +170,18 @@ func (h *Handler) completeSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Shape validation (all errors collected so the wizard can show them at once).
+	// Gitea 在工作台模式下为可选项：全空时跳过 Gitea 校验与落库；若填写了任一项则按完整契约校验。
+	hasGitea := giteaURL != "" || giteaToken != ""
 	var problems []string
-	if giteaURL == "" {
-		problems = append(problems, "gitea.url 不能为空")
-	} else if !strings.HasPrefix(giteaURL, "http://") && !strings.HasPrefix(giteaURL, "https://") {
-		problems = append(problems, "gitea.url 必须以 http:// 或 https:// 开头")
-	}
-	if giteaToken == "" {
-		problems = append(problems, "gitea token 不能为空")
+	if hasGitea {
+		if giteaURL == "" {
+			problems = append(problems, "gitea.url 不能为空")
+		} else if !strings.HasPrefix(giteaURL, "http://") && !strings.HasPrefix(giteaURL, "https://") {
+			problems = append(problems, "gitea.url 必须以 http:// 或 https:// 开头")
+		}
+		if giteaToken == "" {
+			problems = append(problems, "gitea token 不能为空")
+		}
 	}
 	if !setupProviderNameRe.MatchString(provider) {
 		problems = append(problems, "provider 名称只能包含小写字母、数字、连字符")
@@ -196,33 +200,40 @@ func (h *Handler) completeSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authoritative re-test of Gitea before persisting (cheap, catches typos
-	// even if the wizard's own test step was skipped).
-	testRes, err := gitea.NewClient(giteaURL, giteaToken).TestConnection()
-	if err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "message": "Gitea 连接测试失败: " + err.Error()})
-		return
-	}
-	if !testRes.OK {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "message": "Gitea 连接测试未通过: " + testRes.Message})
-		return
-	}
-
-	webhookSecret := strings.TrimSpace(req.WebhookSecret)
-	secretGenerated := false
-	if webhookSecret == "" {
-		// Preserve an already-configured secret (e.g. absorbed earlier from
-		// GITEA_WEBHOOK_SECRET) instead of silently replacing it with a fresh
-		// random one — the old value would be unrecoverable.
-		webhookSecret = h.cfgManager.Get().Gitea.WebhookSecret
-	}
-	if webhookSecret == "" {
-		webhookSecret, err = config.GenerateWebhookSecret()
+	var (
+		testRes         *gitea.ConnectionTestResult
+		webhookSecret   string
+		secretGenerated bool
+	)
+	if hasGitea {
+		// Authoritative re-test of Gitea before persisting (cheap, catches typos
+		// even if the wizard's own test step was skipped).
+		var err error
+		testRes, err = gitea.NewClient(giteaURL, giteaToken).TestConnection()
 		if err != nil {
-			writeError(w, 500, "生成 webhook_secret 失败: "+err.Error())
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "message": "Gitea 连接测试失败: " + err.Error()})
 			return
 		}
-		secretGenerated = true
+		if !testRes.OK {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "message": "Gitea 连接测试未通过: " + testRes.Message})
+			return
+		}
+
+		webhookSecret = strings.TrimSpace(req.WebhookSecret)
+		if webhookSecret == "" {
+			// Preserve an already-configured secret (e.g. absorbed earlier from
+			// GITEA_WEBHOOK_SECRET) instead of silently replacing it with a fresh
+			// random one — the old value would be unrecoverable.
+			webhookSecret = h.cfgManager.Get().Gitea.WebhookSecret
+		}
+		if webhookSecret == "" {
+			webhookSecret, err = config.GenerateWebhookSecret()
+			if err != nil {
+				writeError(w, 500, "生成 webhook_secret 失败: "+err.Error())
+				return
+			}
+			secretGenerated = true
+		}
 	}
 
 	// Merge the provider into the existing providers map so other configured
@@ -244,12 +255,14 @@ func (h *Handler) completeSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entries := map[string]string{
-		"gitea.url":             giteaURL,
-		"gitea.admin_token":     giteaToken,
-		"gitea.webhook_secret":  webhookSecret,
 		"llm.providers":         string(providersJSON),
 		"llm.defaults.provider": provider,
 		"llm.defaults.model":    model,
+	}
+	if hasGitea {
+		entries["gitea.url"] = giteaURL
+		entries["gitea.admin_token"] = giteaToken
+		entries["gitea.webhook_secret"] = webhookSecret
 	}
 	for key, value := range entries {
 		if err := h.cfgManager.Update(key, value); err != nil {
@@ -262,16 +275,23 @@ func (h *Handler) completeSetup(w http.ResponseWriter, r *http.Request) {
 	h.notifyConfigChange()
 
 	// C-13: best-effort auto-register the inbound webhook if a public URL is
-	// configured. Non-fatal: failures are logged, never block setup completion.
-	if pu := strings.TrimSpace(h.cfgManager.Get().Server.PublicURL); pu != "" {
-		go h.ensureInboundWebhook(pu, webhookSecret)
+	// configured alongside Gitea. Non-fatal: failures are logged, never block setup completion.
+	if hasGitea {
+		if pu := strings.TrimSpace(h.cfgManager.Get().Server.PublicURL); pu != "" {
+			go h.ensureInboundWebhook(pu, webhookSecret)
+		}
 	}
 
 	// Audit (C-16): never log secrets.
 	if h.db != nil {
-		h.db.LogOperation(0, 0, "setup_complete",
-			fmt.Sprintf("初始化完成: gitea.url=%s gitea_user=%s llm.provider=%s llm.model=%s webhook_secret=%s",
-				giteaURL, testRes.Username, provider, model, maskSecret(webhookSecret)))
+		if hasGitea {
+			h.db.LogOperation(0, 0, "setup_complete",
+				fmt.Sprintf("初始化完成: gitea.url=%s gitea_user=%s llm.provider=%s llm.model=%s webhook_secret=%s",
+					giteaURL, testRes.Username, provider, model, maskSecret(webhookSecret)))
+		} else {
+			h.db.LogOperation(0, 0, "setup_complete",
+				fmt.Sprintf("初始化完成(跳过Gitea): llm.provider=%s llm.model=%s", provider, model))
+		}
 	}
 
 	// Close the setup surface.
@@ -287,14 +307,16 @@ func (h *Handler) completeSetup(w http.ResponseWriter, r *http.Request) {
 	// Surface non-fatal capability gaps (e.g. no write:admin) so the wizard's
 	// success page can show them as warnings instead of burying them in a
 	// single message string.
-	var giteaWarnings []string
-	for _, chk := range testRes.Checks {
-		if !chk.Required && !chk.OK && !chk.Skipped && chk.Detail != "" {
-			giteaWarnings = append(giteaWarnings, chk.Detail)
+	if testRes != nil {
+		var giteaWarnings []string
+		for _, chk := range testRes.Checks {
+			if !chk.Required && !chk.OK && !chk.Skipped && chk.Detail != "" {
+				giteaWarnings = append(giteaWarnings, chk.Detail)
+			}
 		}
-	}
-	if len(giteaWarnings) > 0 {
-		resp["gitea_warnings"] = giteaWarnings
+		if len(giteaWarnings) > 0 {
+			resp["gitea_warnings"] = giteaWarnings
+		}
 	}
 	if secretGenerated {
 		// Returned once so the operator can paste it into Gitea webhook

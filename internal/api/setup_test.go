@@ -329,6 +329,38 @@ func TestSetupCompleteGiteaRejected(t *testing.T) {
 	assert.Equal(t, "", mgr.Get().Gitea.URL, "nothing may be persisted when the Gitea test fails")
 }
 
+func TestSetupCompleteWithoutGitea(t *testing.T) {
+	h, db, mgr, tokens := newSetupTestHandler(t, incompleteConfig())
+	mux := setupMux(h)
+
+	body := map[string]interface{}{
+		"llm": map[string]string{
+			"provider": "ollama",
+			"model":    "qwen3",
+			"base_url": "http://localhost:11434/v1",
+			"type":     "openai_compatible",
+		},
+	}
+	w := doSetupReq(t, mux, "POST", "/api/setup/complete", tokens.Token(), body)
+	require.Equal(t, 200, w.Code, w.Body.String())
+
+	active := mgr.Get()
+	assert.Equal(t, "", active.Gitea.URL)
+	assert.Equal(t, "ollama", active.LLM.Defaults.Provider)
+	assert.Equal(t, "qwen3", active.LLM.Defaults.Model)
+	assert.False(t, h.setupRequired())
+
+	logs, err := db.ListOperationLogs(10, 0)
+	require.NoError(t, err)
+	found := false
+	for _, l := range logs {
+		if l.Action == "setup_complete" && strings.Contains(l.Detail, "ollama") {
+			found = true
+		}
+	}
+	assert.True(t, found)
+}
+
 // Regression for the field failure: a token granted only write:admin +
 // write:repository gets a 403 on GET /user (Gitea ≥1.22 scopes are
 // per-category independent). The wizard must surface a precise read:user
@@ -358,8 +390,17 @@ func TestSetupCompleteValidation(t *testing.T) {
 	h, _, _, tokens := newSetupTestHandler(t, incompleteConfig())
 	mux := setupMux(h)
 
-	// Missing almost everything.
+	// Missing almost everything (Gitea is optional; LLM fields remain required).
 	w := doSetupReq(t, mux, "POST", "/api/setup/complete", tokens.Token(), map[string]interface{}{})
+	assert.Equal(t, 400, w.Code)
+	assert.Contains(t, w.Body.String(), "provider")
+	assert.NotContains(t, w.Body.String(), "gitea")
+
+	// Partial / malformed Gitea input is still validated strictly when provided.
+	w = doSetupReq(t, mux, "POST", "/api/setup/complete", tokens.Token(), map[string]interface{}{
+		"gitea": map[string]string{"url": "invalid-url"},
+		"llm":   map[string]string{"provider": "ollama", "model": "qwen3", "base_url": "http://localhost:11434/v1"},
+	})
 	assert.Equal(t, 400, w.Code)
 	assert.Contains(t, w.Body.String(), "gitea")
 
