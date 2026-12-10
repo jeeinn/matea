@@ -331,8 +331,11 @@ const saveRepos = async () => {
   savingRepos.value = true
   try {
     const saved = await api.put(`/projects/${selectedProject.value.id}/repos`, { repos: editableRepos.value })
-    selectedProject.value.repos = saved || []
-    editableRepos.value = (saved || []).map(r => ({ ...r }))
+    const nextRepos = saved || []
+    selectedProject.value.repos = nextRepos
+    const inList = projects.value.find(p => p.id === selectedProject.value.id)
+    if (inList) inList.repos = nextRepos
+    editableRepos.value = nextRepos.map(r => ({ ...r }))
     ElMessage.success('仓库配置已保存')
   } catch (e) {
     ElMessage.error(e.message || '保存失败')
@@ -348,7 +351,8 @@ const submitCreateProj = async () => {
     showCreateProj.value = false
     newProj.value = { name: '', slug: '', kind: 'software', description: '' }
     await loadAll()
-    selectProject(created)
+    const target = projects.value.find(p => p.id === created.id) || created
+    selectProject(target)
   } catch (e) {
     ElMessage.error(e.message || '创建失败')
   }

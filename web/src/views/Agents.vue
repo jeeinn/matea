@@ -56,7 +56,7 @@
           :total="agents.length"
           :page-sizes="[10, 20, 50]"
           layout="total, sizes, prev, pager, next"
-          small
+          size="small"
         />
       </div>
     </el-card>

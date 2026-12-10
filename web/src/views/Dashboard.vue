@@ -172,11 +172,11 @@
         </el-form-item>
         <el-form-item label="预估难度">
           <el-radio-group v-model="newMission.difficulty">
-            <el-radio-button label="">自动/未定</el-radio-button>
-            <el-radio-button label="S">S</el-radio-button>
-            <el-radio-button label="M">M</el-radio-button>
-            <el-radio-button label="L">L</el-radio-button>
-            <el-radio-button label="XL">XL</el-radio-button>
+            <el-radio-button value="">自动/未定</el-radio-button>
+            <el-radio-button value="S">S</el-radio-button>
+            <el-radio-button value="M">M</el-radio-button>
+            <el-radio-button value="L">L</el-radio-button>
+            <el-radio-button value="XL">XL</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item label="初始需求文档">
