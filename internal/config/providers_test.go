@@ -32,6 +32,10 @@ func TestModelToolsDenied(t *testing.T) {
 	if ModelToolsDenied(&ModelDefinition{ID: "vendor-mystery-v1", Name: "vendor-mystery-v1", SupportsTools: false}) {
 		t.Fatal("sparse unknown must allow")
 	}
+	// Synthetic empty-ID fixture with tools off
+	if !ModelToolsDenied(&ModelDefinition{SupportsTools: false}) {
+		t.Fatal("empty-ID explicit tools-off fixture must deny")
+	}
 	// Intentionally configured custom with tools off
 	if !ModelToolsDenied(&ModelDefinition{
 		ID:            "my-local",

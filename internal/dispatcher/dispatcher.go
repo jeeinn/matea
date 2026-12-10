@@ -224,7 +224,7 @@ func (d *Dispatcher) SetWorkflowComponents(registry *agents.Registry, resolver *
 
 	// Wire task completion callback for WorkflowContext + Session updates
 	d.executor.SetOnComplete(func(task *store.Task) {
-		if wfMgr == nil || task == nil {
+		if wfMgr == nil || !isIssueWorkflowTask(task) {
 			return
 		}
 		ctx, err := d.db.GetWorkflowContext(task.Repo, task.IssueID)
@@ -252,7 +252,7 @@ func (d *Dispatcher) SetWorkflowComponents(registry *agents.Registry, resolver *
 
 	// Wire task failure callback: rollback workflow stage + release in-flight lock
 	d.executor.SetOnFailed(func(task *store.Task) {
-		if task == nil {
+		if !isIssueWorkflowTask(task) {
 			return
 		}
 		if wfMgr != nil {
@@ -265,6 +265,19 @@ func (d *Dispatcher) SetWorkflowComponents(registry *agents.Registry, resolver *
 		}
 		d.releaseIssueLock(task.Repo, task.IssueID)
 	})
+}
+
+// isIssueWorkflowTask reports whether a task is tied to a single-repo issue/PR
+// workflow context. Pure Mission tasks (MissionID > 0 with IssueID == 0, or
+// empty Repo) do not own a single-repo WorkflowContext or issue in-flight lock.
+func isIssueWorkflowTask(task *store.Task) bool {
+	if task == nil {
+		return false
+	}
+	if task.MissionID > 0 && task.IssueID == 0 {
+		return false
+	}
+	return task.Repo != "" && task.IssueID > 0
 }
 
 // SetWorkflowPolicy replaces the live L2 policy (e.g. after WebUI config hot-reload).

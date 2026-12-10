@@ -120,3 +120,157 @@ func TestMissionAnalyzeRunnerInjectsL0AndExecutesL1MemoryTool(t *testing.T) {
 	}
 	assert.True(t, foundToolResp, "expected L1 project_memory_search tool response in loop messages")
 }
+
+type singleShotCaptureProvider struct {
+	calls    int
+	requests []*llm.ChatRequest
+	content  string
+}
+
+func (p *singleShotCaptureProvider) ChatCompletion(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+	p.calls++
+	p.requests = append(p.requests, req)
+	return &llm.ChatResponse{Content: p.content, FinishReason: "stop"}, nil
+}
+
+func TestMissionAnalyzeRunnerFallsBackToSingleShotWhenModelToolsDenied(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mission_notools.db"))
+	require.NoError(t, err)
+	defer db.Close()
+
+	proj := &store.Project{Name: "知识项目", Slug: "kb", Kind: store.ProjectKindGeneral}
+	require.NoError(t, db.CreateProject(proj))
+	mission := &store.Mission{Title: "架构评估", ProjectID: proj.ID, Status: store.MissionStatusRunning}
+	require.NoError(t, db.CreateMission(mission))
+
+	agent := &store.Agent{
+		Name:          "reasoner",
+		GiteaUsername: "reasoner",
+		GiteaToken:    "tok",
+		Role:          store.RoleAnalyze,
+		Provider:      "deepseek",
+		Model:         "deepseek-reasoner",
+		Status:        "active",
+	}
+	require.NoError(t, db.CreateAgent(agent))
+
+	task := &store.Task{
+		Event:      "mission_analyze",
+		AgentID:    agent.ID,
+		TaskType:   "mission_analyze",
+		Status:     store.StatusRunning,
+		MissionID:  mission.ID,
+		OutputSink: store.OutputSinkMissionDoc,
+	}
+	require.NoError(t, db.CreateTask(task))
+
+	prov := &singleShotCaptureProvider{content: "## 单轮分析结论"}
+	reg := llm.NewRegistry(&config.LLMConfig{})
+	reg.Register("deepseek", prov)
+
+	sbCfg := sandbox.DefaultConfig()
+	sbCfg.BaseDir = t.TempDir()
+	factory := NewRunnerFactory(reg, nil, db, config.DefaultAgentDefaults(), config.DefaultAgentLoopConfig(), nil, nil, nil, sbCfg, nil, "")
+	factory.SetModelMetaProvider(&stubModelMeta{
+		defs: map[string]*config.ModelDefinition{
+			"deepseek/deepseek-reasoner": {
+				ID:            "deepseek-reasoner",
+				SupportsTools: false,
+			},
+		},
+	})
+
+	res, err := factory.GetRunner("mission_analyze").Run(context.Background(), task, agent)
+	require.NoError(t, err)
+	assert.Equal(t, "mission_doc", res.Action)
+	assert.Equal(t, "## 单轮分析结论", res.Content)
+	assert.Equal(t, 1, prov.calls)
+	require.Len(t, prov.requests, 1)
+	assert.Empty(t, prov.requests[0].Tools, "known non-tool model must not receive tools payload")
+	assert.NotContains(t, prov.requests[0].Messages[0].Content, "project_memory_search",
+		"single-shot fallback system prompt must not instruct model to invoke tools")
+}
+
+// 遵循 origin/fix/sensenova-model-tools-gate 原则：稀疏/未知模型元数据（ID-only）不得被误杀，
+// 应照常进入多轮工具循环。
+func TestMissionAnalyzeRunnerAllowsSparseUnknownModelTools(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mission_sparse.db"))
+	require.NoError(t, err)
+	defer db.Close()
+
+	proj := &store.Project{Name: "知识项目", Slug: "kb-sparse", Kind: store.ProjectKindGeneral}
+	require.NoError(t, db.CreateProject(proj))
+	mission := &store.Mission{Title: "方案分析", ProjectID: proj.ID, Status: store.MissionStatusRunning}
+	require.NoError(t, db.CreateMission(mission))
+
+	agent := &store.Agent{
+		Name:          "sn-agent",
+		GiteaUsername: "sn-agent",
+		GiteaToken:    "tok",
+		Role:          store.RoleAnalyze,
+		Provider:      "sensenova",
+		Model:         "sensenova-6.8-flash-lite",
+		Status:        "active",
+	}
+	require.NoError(t, db.CreateAgent(agent))
+
+	task := &store.Task{
+		Event:      "mission_analyze",
+		AgentID:    agent.ID,
+		TaskType:   "mission_analyze",
+		Status:     store.StatusRunning,
+		MissionID:  mission.ID,
+		OutputSink: store.OutputSinkMissionDoc,
+	}
+	require.NoError(t, db.CreateTask(task))
+
+	prov := &singleShotCaptureProvider{content: "## 分析完成"}
+	reg := llm.NewRegistry(&config.LLMConfig{})
+	reg.Register("sensenova", prov)
+
+	sbCfg := sandbox.DefaultConfig()
+	sbCfg.BaseDir = t.TempDir()
+	factory := NewRunnerFactory(reg, nil, db, config.DefaultAgentDefaults(), config.DefaultAgentLoopConfig(), nil, nil, nil, sbCfg, nil, "")
+	factory.SetModelMetaProvider(&stubModelMeta{
+		defs: map[string]*config.ModelDefinition{
+			"sensenova/sensenova-6.8-flash-lite": {
+				ID:            "sensenova-6.8-flash-lite",
+				Name:          "sensenova-6.8-flash-lite",
+				SupportsTools: false, // sparse discovery-shaped zero-value
+			},
+		},
+	})
+
+	res, err := factory.GetRunner("mission_analyze").Run(context.Background(), task, agent)
+	require.NoError(t, err)
+	assert.Equal(t, "## 分析完成", res.Content)
+	require.Len(t, prov.requests, 1)
+	assert.NotEmpty(t, prov.requests[0].Tools, "sparse unknown model must stay allowed to use tools")
+}
+
+func TestAnalyzeRunnerLoopFallsBackToSingleShotWhenModelToolsDenied(t *testing.T) {
+	prov := &singleShotCaptureProvider{content: "单轮 Issue 分析结果"}
+	reg := llm.NewRegistry(&config.LLMConfig{})
+	reg.Register("deepseek", prov)
+
+	sb := newMinimalSandbox(t)
+	factory := NewRunnerFactory(reg, nil, nil, config.DefaultAgentDefaults(), config.DefaultAgentLoopConfig(), nil, nil, nil, sandbox.DefaultConfig(), nil, "")
+	factory.SetModelMetaProvider(&stubModelMeta{
+		defs: map[string]*config.ModelDefinition{
+			"deepseek/deepseek-reasoner": {
+				ID:            "deepseek-reasoner",
+				SupportsTools: false,
+			},
+		},
+	})
+
+	runner := NewAnalyzeRunner(factory)
+	agent := &store.Agent{Provider: "deepseek", Model: "deepseek-reasoner", Role: store.RoleAnalyze}
+	task := &store.Task{ID: 7, Repo: "owner/repo", IssueID: 1, TaskType: "analyze_issue", Context: "分析这个 issue"}
+
+	res, err := runner.runAnalyzeLoop(context.Background(), task, agent, prov, sb)
+	require.NoError(t, err)
+	assert.Contains(t, res.Content, "单轮 Issue 分析结果")
+	require.Len(t, prov.requests, 1)
+	assert.Empty(t, prov.requests[0].Tools, "analyze loop must fall back to single-shot without tools for known non-tool model")
+}

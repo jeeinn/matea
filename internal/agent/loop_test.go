@@ -263,6 +263,33 @@ func TestAgentLoopSendsToolsWhenModelSupports(t *testing.T) {
 	}
 }
 
+func TestAgentLoopKeepsToolsForSparseUnknownModel(t *testing.T) {
+	provider := &toolsCaptureProvider{}
+	registry := NewToolRegistry()
+	registry.Register(&ToolDef{
+		Name:        "noop",
+		Description: "noop",
+		Parameters:  llm.Parameters{Type: "object", Properties: map[string]llm.Property{}},
+		Fn:          func(map[string]interface{}) (string, error) { return "ok", nil },
+	})
+	loop := NewAgentLoopWithConfig(provider, registry, "sensenova-6.8-flash-lite", 1024, 8192, 0.3, config.AgentLoopConfig{
+		MaxIterations: 1,
+	})
+	loop.SetModelMeta(&config.ModelDefinition{
+		ID:            "sensenova-6.8-flash-lite",
+		Name:          "sensenova-6.8-flash-lite",
+		SupportsTools: false,
+	})
+
+	_, err := loop.Run(context.Background(), []llm.Message{{Role: "user", Content: "go"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !provider.sawTools {
+		t.Fatal("expected Tools to be preserved for sparse unknown model metadata")
+	}
+}
+
 type pseudoToolCallProvider struct {
 	content string
 }

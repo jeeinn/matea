@@ -1,12 +1,15 @@
 package dispatcher
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -493,4 +496,58 @@ func TestEmitPrMergedNilClientNoop(t *testing.T) {
 	d := NewDispatcher(db, giteaCfg, dispatcherCfg, nil, nil, sandboxCfg, config.DefaultMCPConfig())
 	// No SetDeliverConfig → deliverClient nil.
 	d.emitPrMerged("owner/repo", 7, 0)
+}
+
+func TestIsIssueWorkflowTask(t *testing.T) {
+	cases := []struct {
+		name string
+		task *store.Task
+		want bool
+	}{
+		{name: "nil task", task: nil, want: false},
+		{name: "pure mission_analyze task", task: &store.Task{ID: 1, MissionID: 1, TaskType: "mission_analyze"}, want: false},
+		{name: "mission task with repo but no issue", task: &store.Task{ID: 2, MissionID: 3, Repo: "owner/repo", IssueID: 0}, want: false},
+		{name: "empty repo task", task: &store.Task{ID: 3, Repo: "", IssueID: 5}, want: false},
+		{name: "single-repo issue task", task: &store.Task{ID: 4, Repo: "owner/repo", IssueID: 12}, want: true},
+		{name: "mission child work item tied to issue", task: &store.Task{ID: 5, MissionID: 1, Repo: "owner/repo", IssueID: 12}, want: true},
+	}
+	for _, tc := range cases {
+		if got := isIssueWorkflowTask(tc.task); got != tc.want {
+			t.Errorf("%s: isIssueWorkflowTask() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestMissionTaskCallbacksSkipWorkflowContextWarning(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	d := NewDispatcher(
+		db,
+		&config.GiteaConfig{URL: "http://localhost:0"},
+		&config.DispatcherConfig{MaxConcurrent: 1, QueueSize: 10},
+		nil, nil, sandbox.DefaultConfig(), config.DefaultMCPConfig(),
+	)
+	wfMgr := workflow.NewWorkflowManager(db)
+	d.SetWorkflowComponents(nil, nil, wfMgr, nil, nil, nil, nil)
+
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origOut)
+
+	missionTask := &store.Task{
+		ID:         1,
+		TaskType:   "mission_analyze",
+		MissionID:  1,
+		Repo:       "",
+		IssueID:    0,
+		OutputSink: store.OutputSinkMissionDoc,
+	}
+	d.executor.onComplete(missionTask)
+	d.executor.onFailed(missionTask)
+
+	if strings.Contains(buf.String(), "Failed to get workflow context") {
+		t.Fatalf("unexpected WorkflowContext warning for pure Mission task: %s", buf.String())
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	agentpkg "github.com/jeeinn/matea/internal/agent"
+	"github.com/jeeinn/matea/internal/config"
 	"github.com/jeeinn/matea/internal/llm"
 	"github.com/jeeinn/matea/internal/sandbox"
 	"github.com/jeeinn/matea/internal/store"
@@ -176,8 +177,13 @@ func (r *AnalyzeRunner) runAnalyzeLoop(ctx context.Context, task *store.Task, ag
 	maxOutput := r.factory.resolveMaxOutputTokens(agent.MaxOutputTokens, agent.Provider, agent.Model)
 	sampling := r.factory.resolveSamplingParams(agent.Temperature, agent.Provider, agent.Model)
 
-	if !llm.SupportsTools(provider) {
-		log.Printf("[WARN] Task %d provider %q lacks tool support; falling back to single-shot analyze", task.ID, agent.Provider)
+	modelMeta := r.factory.getModelMeta(agent.Provider, agent.Model)
+	if !llm.SupportsTools(provider) || config.ModelToolsDenied(modelMeta) {
+		if !llm.SupportsTools(provider) {
+			log.Printf("[WARN] Task %d provider %q lacks tool support; falling back to single-shot analyze", task.ID, agent.Provider)
+		} else {
+			log.Printf("[WARN] Task %d model %q/%q does not support tool calls (supports_tools=false); falling back to single-shot analyze", task.ID, agent.Provider, agent.Model)
+		}
 		return r.runSingleShot(ctx, task, agent, provider)
 	}
 

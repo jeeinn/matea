@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -371,4 +372,15 @@ Instructions for analyze mode.
 	assert.Contains(t, result, "Instructions for analyze mode.")
 	assert.Contains(t, result, "scripts blocked")
 	assert.Contains(t, result, "Skill Instructions")
+}
+
+func TestListSkillsToolSerializesEmptyPropertiesObject(t *testing.T) {
+	sb := newTestSandbox(t)
+	reg := NewSkillRegistry(sb, t.TempDir())
+	llmTool := NewListSkillsTool(reg).ToLLMTool()
+
+	raw, err := json.Marshal(llmTool)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"properties":{}`)
+	assert.NotContains(t, string(raw), `"properties":null`)
 }

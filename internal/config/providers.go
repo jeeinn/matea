@@ -488,8 +488,11 @@ func EnrichModelMetaFromBuiltin(def ModelDefinition) ModelDefinition {
 
 // IsSparseModelMeta reports ID-only / discovery-shaped metadata with no real
 // capability fields filled in (Name empty or equal to ID counts as sparse).
+// A non-empty ID is required so synthetic fixtures like &ModelDefinition{SupportsTools: false}
+// are still honored as an explicit tools-off specification.
 func IsSparseModelMeta(m ModelDefinition) bool {
-	return m.ContextWindow == 0 && m.MaxOutput == 0 &&
+	return m.ID != "" &&
+		m.ContextWindow == 0 && m.MaxOutput == 0 &&
 		(m.Name == "" || m.Name == m.ID) &&
 		m.Description == "" &&
 		m.InputPrice == 0 && m.OutputPrice == 0

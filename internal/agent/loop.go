@@ -129,7 +129,7 @@ func (a *AgentLoop) SetNoProgressGuard(limit int, progressSnap func() string) {
 // Returns the final assistant message content.
 func (a *AgentLoop) Run(ctx context.Context, messages []llm.Message) (string, error) {
 	tools := a.registry.ToLLMTools()
-	if a.modelMeta != nil && !a.modelMeta.SupportsTools {
+	if config.ModelToolsDenied(a.modelMeta) {
 		tools = nil
 	}
 

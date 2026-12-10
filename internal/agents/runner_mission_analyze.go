@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	agentpkg "github.com/jeeinn/matea/internal/agent"
+	"github.com/jeeinn/matea/internal/config"
 	"github.com/jeeinn/matea/internal/gitea"
 	"github.com/jeeinn/matea/internal/llm"
 	"github.com/jeeinn/matea/internal/sandbox"
@@ -130,15 +131,24 @@ func (r *MissionAnalyzeRunner) Run(ctx context.Context, task *store.Task, agent 
 
 	clonedRepos, cloneWarnings := r.cloneProjectReposReadOnly(ctx, sb, repos, agent)
 	userPrompt := buildMissionAnalyzeUserPrompt(mission, project, repos, docs, l0Digest, clonedRepos, cloneWarnings, task.Context)
-	systemPrompt := buildMissionAnalyzeSystemPrompt(agent, sb.WorkDir, len(clonedRepos) > 0)
 
 	maxInput := r.factory.resolveMaxInputTokens(agent.MaxInputTokens, agent.Provider, agent.Model)
 	maxOutput := r.factory.resolveMaxOutputTokens(agent.MaxOutputTokens, agent.Provider, agent.Model)
 	sampling := r.factory.resolveSamplingParams(agent.Temperature, agent.Provider, agent.Model)
+	modelMeta := r.factory.getModelMeta(agent.Provider, agent.Model)
 
-	if !llm.SupportsTools(provider) {
+	// 遵循 origin/fix/sensenova-model-tools-gate 原则：仅拒绝已知 supports_tools=false，
+	// 不误杀稀疏/未知元数据；不可用时直接降级单轮分析并关闭工具提示词，避免伪工具调用。
+	if !llm.SupportsTools(provider) || config.ModelToolsDenied(modelMeta) {
+		if !llm.SupportsTools(provider) {
+			log.Printf("[WARN] Task %d provider %q lacks tool support; falling back to single-shot mission analyze", task.ID, agent.Provider)
+		} else {
+			log.Printf("[WARN] Task %d model %q/%q does not support tool calls (supports_tools=false); falling back to single-shot mission analyze", task.ID, agent.Provider, agent.Model)
+		}
+		systemPrompt := buildMissionAnalyzeSystemPrompt(agent, sb.WorkDir, len(clonedRepos) > 0, false)
 		return r.runSingleShot(ctx, task, agent, provider, systemPrompt, userPrompt, maxInput, maxOutput, sampling)
 	}
+	systemPrompt := buildMissionAnalyzeSystemPrompt(agent, sb.WorkDir, len(clonedRepos) > 0, true)
 
 	packID := r.factory.resolveToolPack(task.TaskType)
 	packCfg, ok := r.factory.toolPacks.Packs[packID]
@@ -336,7 +346,7 @@ func safeRepoDirName(fullName string) string {
 	return s
 }
 
-func buildMissionAnalyzeSystemPrompt(agent *store.Agent, workDir string, hasClonedRepos bool) string {
+func buildMissionAnalyzeSystemPrompt(agent *store.Agent, workDir string, hasClonedRepos bool, toolsEnabled bool) string {
 	var sb strings.Builder
 	sb.WriteString("你是 Matea 工作台的跨仓架构师与需求分析专家。你的职责是基于 Mission 文档、项目共享记忆以及多仓只读代码（若有），输出结构化、可执行的技术方案与影响面判断。\n\n")
 	sb.WriteString("输出请使用清晰的 Markdown，包含：\n")
@@ -344,11 +354,15 @@ func buildMissionAnalyzeSystemPrompt(agent *store.Agent, workDir string, hasClon
 	sb.WriteString("2. **涉及仓库与边界判断**（若为多仓项目，逐仓列出需改动的模块/接口契约；若为非代码项目则列出交付物拆解）\n")
 	sb.WriteString("3. **风险、依赖与待人工确认项**\n")
 	sb.WriteString("4. **建议下一步分仓子任务（WorkItems）与验收标准**\n\n")
-	sb.WriteString("可用工具提示：请优先使用 `project_memory_search` / `project_memory_read` 查询项目已有契约、构建与测试流程；不要臆造未读取的文件路径。\n")
-	if hasClonedRepos {
-		sb.WriteString(fmt.Sprintf("\n## 只读多仓工作区\n\n工作目录为 `%s`，各仓库位于 `repos/<owner>__<repo>` 下，所有文件路径请使用相对路径。\n", workDir))
+	if toolsEnabled {
+		sb.WriteString("可用工具提示：请优先使用 `project_memory_search` / `project_memory_read` 查询项目已有契约、构建与测试流程；不要臆造未读取的文件路径。\n")
+		if hasClonedRepos {
+			sb.WriteString(fmt.Sprintf("\n## 只读多仓工作区\n\n工作目录为 `%s`，各仓库位于 `repos/<owner>__<repo>` 下，所有文件路径请使用相对路径。\n", workDir))
+		} else {
+			sb.WriteString("\n## 工作区说明\n\n本次任务未挂载本地代码仓（纯知识项目或仓库未克隆），请基于 Mission 文档与项目共享记忆进行分析。\n")
+		}
 	} else {
-		sb.WriteString("\n## 工作区说明\n\n本次任务未挂载本地代码仓（纯知识项目或仓库未克隆），请基于 Mission 文档与项目共享记忆进行分析。\n")
+		sb.WriteString("## 工作区与工具说明\n\n当前 Provider 或模型不支持工具调用，本次任务以单轮模式执行。请仅依据提供的 Mission 文档与 L0 项目共享记忆摘要进行分析，不要臆造文件路径，也不要输出工具调用标记。\n")
 	}
 	if agent != nil && strings.TrimSpace(agent.SystemPrompt) != "" {
 		sb.WriteString("\n## Agent 角色补充设定\n\n")

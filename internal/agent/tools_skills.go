@@ -493,7 +493,8 @@ func NewListSkillsTool(skillReg *SkillRegistry) *ToolDef {
 		Name:        "list_skills",
 		Description: "List available skills discovered from SKILL.md files. Returns name and description only; use load_skill to access full instructions and tools.",
 		Parameters: llm.Parameters{
-			Type: "object",
+			Type:       "object",
+			Properties: map[string]llm.Property{},
 		},
 		Fn: func(params map[string]interface{}) (string, error) {
 			if err := skillReg.ScanSkills(); err != nil {
