@@ -113,6 +113,20 @@ go test ./tests/integration/ -v -run TestWebhookIssueAssigned  # 单测函数
 - 集成测试用 `NewTestEnv(t)` + `defer env.Cleanup()` 管理生命周期。
 - 本机真实 Gitea E2E（非 CI）：见 `scripts/TESTING.md` 与 `scripts/windows/e2e-*.ps1`，凭据放 `data/e2e-env.local`（已 gitignore，勿提交）。
 
+### 本地 Web UI / Playwright E2E 验证
+
+改动前端页面、工作台 API 或多轮 Agent 编排后，可在无真实 Gitea/外网 LLM 的情况下跑一轮完全隔离的浏览器端到端回归：
+
+- **环境完全隔离**：将二进制编译到临时目录（如 `%TEMP%\matea-e2e\matea.exe`），使用独立端口（如 `18080`）和临时 `config.yaml`，把 `database.path`、`workspace.base_dir`、`sandbox.base_dir`、`logging.path` 全部指向临时目录，严禁污染仓库根目录、`config.yaml` 与 `data/`。
+- **绕过首启向导与首次改密**：临时配置填齐 `gitea.url`、`gitea.admin_token`、`llm.providers`、`llm.defaults` 后，后端 `CheckSetup` 返回 `setup_required: false`，访问 `/` 会直接跳转 `/login`；使用默认管理员 `admin`/`admin123` 登录后会自动重定向到 `/change-password` 完成强制改密，再进入 `/` 看板。
+- **双 Mock Server 跑通全链路**：在测试脚本内嵌一个本地 HTTP 服务（如 `:18081`）同时模拟：
+  - **Mock OpenAI**：实现 `GET /v1/models`（在 provider 中配置 `models: []` 可触发动态发现）与 `POST /v1/chat/completions`（首轮无 `role: "tool"` 消息时返回 `tool_calls` 触发 `project_memory_search` 等工具；次轮校验工具结果并返回结构化 Markdown）。
+  - **Mock Gitea**：设 `gitea.auto_provision: false` 避免建 Agent 时调用 Gitea 建号；提供 `/api/v1/user`、`/api/v1/repos/search`、`/api/v1/admin/hooks` 等最小 JSON 响应；对 `*.git/*` 请求直接返回 404，让只读浅克隆快速降级为告警而非超时阻塞。
+- **关键坑点与规避**：
+  - **零污染复用浏览器**：直接复用本机已有 Playwright 与 `channel: 'msedge'` / `'chrome'`，不要向 `web/package.json` 写入临时测试依赖，也不要提交 `web/package-lock.json` 的无依赖抖动。
+  - **日志路径与 Windows 进程清理**：`logging.path` 是目录而非文件，重置环境需递归删除；Windows 下 `SIGTERM` 易留存句柄导致 `EPERM`，`finally` 中应用 `taskkill /PID <pid> /T /F` 彻底终止测试进程树并删除临时目录。
+  - **Element Plus 与断言捕获**：可过滤 `el-select`（`filterable`）需点击 `.el-select__wrapper` 而非内部 `<input>`；版本标签（如 `v2`）或表格同名列易触发 Playwright strict mode，宜限定父容器或使用 `{ exact: true }`；同时挂载 `console`、`pageerror` 与 `response (status >= 400)` 监听器，一并排查 Element Plus 弃用警告和 404 资源。
+
 ## 代码风格与开发约定
 
 - 标准 Go 风格（`gofmt`）；无 linter 配置，以 `go vet` 为底线。
