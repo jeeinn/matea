@@ -73,6 +73,10 @@ type Executor struct {
 	// serial_queue: in-process claim so two workers cannot start the same agent.
 	agentMu   sync.Mutex
 	agentBusy map[int64]bool
+
+	// outputSinks routes task writeback by task.OutputSink (default: vcsOutputSink).
+	sinkMu      sync.RWMutex
+	outputSinks map[string]OutputSink
 }
 
 type runningTask struct {
@@ -594,14 +598,16 @@ func (e *Executor) finalizeTaskResult(task *store.Task, runErr error) {
 	task.FinishedAt = &finished
 
 	if runErr != nil {
-		// Failure path: write failure comment + fire onFailed, then persist
-		// status=failed so the workflow rollback is observable by the time
-		// external watchers see the status flip.
+		// Failure path: write failure notice via output sink + fire onFailed,
+		// then persist status=failed so the workflow rollback is observable by
+		// the time external watchers see the status flip.
 		task.Status = store.StatusFailed
 		task.Error = runErr.Error()
 		log.Printf("[ERROR] Task %d failed: %v", task.ID, runErr)
-		if writeErr := e.writeFailureToGitea(task, runErr); writeErr != nil {
-			log.Printf("[ERROR] Task %d failure writeback failed: %v", task.ID, writeErr)
+		if sink, sinkErr := e.resolveOutputSink(task); sinkErr != nil {
+			log.Printf("[ERROR] Task %d failure writeback skipped: %v", task.ID, sinkErr)
+		} else if writeErr := sink.WriteFailure(task, runErr); writeErr != nil {
+			log.Printf("[ERROR] Task %d failure writeback failed (%s): %v", task.ID, sink.Name(), writeErr)
 		}
 		if e.onFailed != nil {
 			e.onFailed(task)
@@ -613,14 +619,23 @@ func (e *Executor) finalizeTaskResult(task *store.Task, runErr error) {
 	// Runner succeeded — attempt writeback BEFORE committing success so that
 	// a writeback failure is observable in task.Status / task.Error instead of
 	// being silently swallowed (P0.1: 写回可靠性).
-	if writeErr := e.writeBackToGitea(task); writeErr != nil {
+	sink, sinkErr := e.resolveOutputSink(task)
+	var writeErr error
+	if sinkErr != nil {
+		writeErr = sinkErr
+	} else {
+		writeErr = sink.WriteResult(task)
+	}
+	if writeErr != nil {
 		wbErr := fmt.Errorf("writeback failed: %w", writeErr)
 		task.Status = store.StatusPartial
 		task.Error = wbErr.Error()
 		log.Printf("[ERROR] Task %d writeback failed (marked partial): %v", task.ID, writeErr)
-		// Best-effort notice via admin token — the agent token may be the culprit.
-		if commentErr := e.writePartialFailureComment(task, wbErr); commentErr != nil {
-			log.Printf("[ERROR] Task %d partial-failure comment also failed: %v", task.ID, commentErr)
+		// Best-effort partial failure notice via the resolved sink.
+		if sink != nil {
+			if commentErr := sink.WritePartialFailure(task, wbErr); commentErr != nil {
+				log.Printf("[ERROR] Task %d partial-failure notice also failed (%s): %v", task.ID, sink.Name(), commentErr)
+			}
 		}
 		// Treat as failure from workflow's perspective: do not advance (no onComplete),
 		// release locks / rollback stage so the issue can accept a manual retry.

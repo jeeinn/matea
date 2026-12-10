@@ -12,9 +12,15 @@ const (
 	StatusRunning = "running"
 	StatusSuccess = "success"
 	StatusFailed  = "failed"
-	// StatusPartial indicates the runner succeeded but Gitea writeback failed.
-	// The task is not pure success: the result exists but was not delivered to the issue/PR.
+	// StatusPartial indicates the runner succeeded but result writeback failed.
+	// The task is not pure success: the result exists but was not delivered to its sink.
 	StatusPartial = "partial"
+)
+
+// OutputSink constants for Task result delivery routing.
+const (
+	OutputSinkVCS        = "vcs"
+	OutputSinkMissionDoc = "mission_doc"
 )
 
 // Task represents an agent execution task.
@@ -42,6 +48,11 @@ type Task struct {
 	// none yet). Persisted so Matea can PATCH the same card after a restart
 	// instead of posting a second one.
 	StatusCommentID int64 `json:"status_comment_id"`
+	// Workbench S0 (T0.2): optional Mission linkage and writeback routing.
+	MissionID  int64  `json:"mission_id,omitempty"`
+	NodeRunID  int64  `json:"node_run_id,omitempty"`
+	WorkItemID int64  `json:"work_item_id,omitempty"`
+	OutputSink string `json:"output_sink,omitempty"`
 }
 
 // TaskUsage represents token usage for a task.
@@ -127,9 +138,15 @@ func (db *DB) CreateTask(t *Task) error {
 		}
 	}
 
-	result, err := db.Exec(`INSERT INTO tasks (event, repo, issue_id, pr_id, agent_id, task_type, context, status, priority, delivery_id, base_branch, session_id, role)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.Event, t.Repo, t.IssueID, t.PRID, t.AgentID, t.TaskType, t.Context, t.Status, t.Priority, t.DeliveryID, t.BaseBranch, t.SessionID, t.Role)
+	outputSink := t.OutputSink
+	if outputSink == "" {
+		outputSink = OutputSinkVCS
+		t.OutputSink = outputSink
+	}
+
+	result, err := db.Exec(`INSERT INTO tasks (event, repo, issue_id, pr_id, agent_id, task_type, context, status, priority, delivery_id, base_branch, session_id, role, mission_id, node_run_id, work_item_id, output_sink)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.Event, t.Repo, t.IssueID, t.PRID, t.AgentID, t.TaskType, t.Context, t.Status, t.Priority, t.DeliveryID, t.BaseBranch, t.SessionID, t.Role, t.MissionID, t.NodeRunID, t.WorkItemID, outputSink)
 	if err != nil {
 		return fmt.Errorf("insert task: %w", err)
 	}
@@ -176,11 +193,11 @@ func (db *DB) UpdateTaskStatusCommentID(id, commentID int64) error {
 }
 
 // taskColumns is the common SELECT column list for tasks.
-const taskColumns = `id, event, repo, issue_id, pr_id, agent_id, task_type, context, status, priority, delivery_id, base_branch, session_id, role, created_at, started_at, finished_at, result, error, status_comment_id`
+const taskColumns = `id, event, repo, issue_id, pr_id, agent_id, task_type, context, status, priority, delivery_id, base_branch, session_id, role, created_at, started_at, finished_at, result, error, status_comment_id, mission_id, node_run_id, work_item_id, output_sink`
 
 // taskScanFields returns scan targets for a Task row.
 func taskScanFields(t *Task) []interface{} {
-	return []interface{}{&t.ID, &t.Event, &t.Repo, &t.IssueID, &t.PRID, &t.AgentID, &t.TaskType, &t.Context, &t.Status, &t.Priority, &t.DeliveryID, &t.BaseBranch, &t.SessionID, &t.Role, &t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.Result, &t.Error, &t.StatusCommentID}
+	return []interface{}{&t.ID, &t.Event, &t.Repo, &t.IssueID, &t.PRID, &t.AgentID, &t.TaskType, &t.Context, &t.Status, &t.Priority, &t.DeliveryID, &t.BaseBranch, &t.SessionID, &t.Role, &t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.Result, &t.Error, &t.StatusCommentID, &t.MissionID, &t.NodeRunID, &t.WorkItemID, &t.OutputSink}
 }
 
 // ListPendingTasks returns all pending tasks ordered by priority and creation time.

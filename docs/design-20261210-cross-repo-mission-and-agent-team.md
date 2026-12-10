@@ -1,7 +1,7 @@
 # Design: Matea 工作台演进——跨仓 Mission、通用编排与 Laravel Go 底座评估
 
 > 日期：2026-12-10  
-> 状态：设计草案（核心取舍待拍板，本文档不落地代码）  
+> 状态：阶段 0 核心决策已定稿（S0-Code 实施中；部分细项保留开放对比）  
 > 范围：产品定位升维（工作台中心化 + VCS 可插拔）、跨仓 Mission 与文档真相、通用自定义 Agent 与可嵌套专家团编排、项目级记忆存储与共享版图、Dash 监控卡片、Laravel Go 底层架构替换评估  
 > 关联现状文档：[ARCHITECTURE.md](ARCHITECTURE.md) · [AGENTS.md](AGENTS.md) · [HUB-BACKENDS.md](HUB-BACKENDS.md) · [TASKS.md](TASKS.md) · 历史平台决策：[archived/20260714-coding-gateway-multi-vcs.md](archived/20260714-coding-gateway-multi-vcs.md)
 
@@ -699,8 +699,17 @@ CREATE TABLE memory_consolidation_runs (
 
 ---
 
-## 10. 下一步行动清单（供团队评审拍板）
+## 10. 阶段 0 已拍板决策与行动清单
 
-1. **拍板第 6 节七项开放取舍**（特别是文档热/冷存储边界、Gitea 是否建镜像 Issue、默认半自动组队策略与 FTS5/可选 Embedding 检索选型）。
-2. **拍板第 7.4 节底层框架路线**：是否立刻安排 1 周时间做 **Laravel Go Spike**（验证 Go 1.27 + Durable Workflow + 单二进制形态），再决定 P0 在现有底座起步还是直接在 Laravel Go 底座起新工作台。
-3. **选定 P0 首个验证样例**：准备一组真实的前后端双仓样例项目（或一份真实 PRD + 几条初始架构/测试流程记忆），作为 P0 跨仓只读判断、项目记忆检索与 Dash 卡片的端到端验收基准。
+### 10.1 已拍板的前置决策（2026-12-10 确认）
+
+1. **底座演进路线（第 7.4 节 → 方案 1）**：先在现有代码库落地零返工前置解耦（`internal/vcs` 最小接口 + `Executor` `OutputSink` 写回分流 + SQLite FTS5 验证），同时独立开展 3–5 天 Laravel Go Spike（需升级/并装 Go 1.27+），根据 Spike 结论再拍板 P0/P1 主壳底座。
+2. **需求文档与产物存储（第 6.1 节 → 方案 A 分阶段落地）**：P0 采用纯 Matea 内置存储（SQLite 版本化 `mission_documents` + 本地 `data/missions/{id}/artifacts/`），表结构预留 `spec_archive_config`，P3 再补可选里程碑 Git 文档仓冷归档。
+3. **VCS 交付形态（第 6.2 节 → 方案 A）**：代码类 Mission 默认仅在有改动的子仓创建 PR（PR 正文回链 Matea Mission），主仓汇总 Issue 作为 Project 可选开关，不创建子仓镜像 Issue。
+4. **P0 首期边界**：聚焦「独立 Mission + PRD/文档 + 跨仓只读判断 + 基础 Project Shared Memory + Dash 监控卡片」最小闭环；Team 模板、研发流 Pipeline 与多仓并行提 PR 归入 P1。
+
+### 10.2 待推进事项
+
+1. 完成阶段 0 零返工解耦（`T0.1` `internal/vcs`、`T0.2` `OutputSink` 写回分流、`T0.3` SQLite FTS5 与中文检索验证）。
+2. 在独立目录执行 Laravel Go 4 项关键验证 Spike（Durable Workflow 挂起重启 / 单二进制 SQLite+Vue / 挂载纯 Go 内核 / Live Props 卡片）。
+3. 准备一组真实前后端双仓样例项目与 PRD，作为 P0 端到端验收基准；其余未闭环细项（如第 6.5/6.7 节细粒度策略）随 P1/P2 启动前按需拍板。

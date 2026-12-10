@@ -306,6 +306,13 @@ func (db *DB) migrate() error {
 		// task's single progress card, so it can be PATCHed in place across
 		// restarts instead of stacking one comment per state change.
 		`ALTER TABLE tasks ADD COLUMN status_comment_id INTEGER NOT NULL DEFAULT 0`,
+		// Workbench S0 (T0.2): optional Mission linkage and OutputSink routing
+		// so non-VCS tasks (e.g. architecture/PRD/research) write back to
+		// mission_documents instead of requiring a Gitea issue/PR target.
+		`ALTER TABLE tasks ADD COLUMN mission_id INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE tasks ADD COLUMN node_run_id INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE tasks ADD COLUMN work_item_id INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE tasks ADD COLUMN output_sink TEXT NOT NULL DEFAULT 'vcs'`,
 	}
 
 	for _, m := range additionalMigrations {
