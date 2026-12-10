@@ -112,4 +112,5 @@ P0–P2 → 写路径/摩擦/Bootstrap（已归档）→ PR 续作注入 review 
 | [matea_产品演进实施计划_保留产品形态_引入_hub_后端.md](matea_产品演进实施计划_保留产品形态_引入_hub_后端.md) | 产品定位与演进规划 |
 | [todo-20260714-LLMProvider-可选增强.md](todo-20260714-LLMProvider-可选增强.md) | LLM 可选增强 |
 | [plan-20260831-internationalization.md](plan-20260831-internationalization.md) | 中英双语 i18n 方案（待实现） |
+| [design-20261210-cross-repo-mission-and-agent-team.md](design-20261210-cross-repo-mission-and-agent-team.md) | 工作台演进设计草案：跨仓 Mission、通用节点编排、项目共享记忆、可插拔 VCS 与 Laravel Go 底座评估 |
 | [archived/](archived/) | 历史设计、计划、评审、签核、E2E（索引见 [archived/README.md](archived/README.md)） |
