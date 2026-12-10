@@ -10,21 +10,66 @@ import (
 
 // TaskQueue is an in-memory task queue backed by SQLite for persistence.
 type TaskQueue struct {
-	mu     sync.Mutex
-	ch     chan *store.Task
-	db     *store.DB
-	size   int
-	stopCh chan struct{}
+	mu      sync.Mutex
+	ch      chan *store.Task
+	db      *store.DB
+	size    int
+	stopCh  chan struct{}
+	inQueue map[int64]bool
 }
 
 // NewTaskQueue creates a new task queue.
 func NewTaskQueue(db *store.DB, size int) *TaskQueue {
 	return &TaskQueue{
-		ch:     make(chan *store.Task, size),
-		db:     db,
-		size:   size,
-		stopCh: make(chan struct{}),
+		ch:      make(chan *store.Task, size),
+		db:      db,
+		size:    size,
+		stopCh:  make(chan struct{}),
+		inQueue: make(map[int64]bool),
 	}
+}
+
+// tryPushLocked attempts a non-blocking send of task t onto q.ch while deduplicating
+// via q.inQueue. Callers MUST hold q.mu.
+func (q *TaskQueue) tryPushLocked(t *store.Task) (pushed bool, alreadyQueued bool) {
+	if t == nil {
+		return false, false
+	}
+	if q.inQueue == nil {
+		q.inQueue = make(map[int64]bool)
+	}
+	if q.inQueue[t.ID] {
+		return false, true
+	}
+	select {
+	case q.ch <- t:
+		q.inQueue[t.ID] = true
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+// tryPush deduplicates and pushes a task onto the in-memory channel.
+func (q *TaskQueue) tryPush(t *store.Task) (pushed bool, alreadyQueued bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tryPushLocked(t)
+}
+
+// MarkDequeued clears the in-memory queued marker for taskID once a worker has
+// popped it from the channel.
+func (q *TaskQueue) MarkDequeued(taskID int64) {
+	q.mu.Lock()
+	delete(q.inQueue, taskID)
+	q.mu.Unlock()
+}
+
+// IsQueued reports whether taskID is currently tracked as present in the in-memory channel.
+func (q *TaskQueue) IsQueued(taskID int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.inQueue[taskID]
 }
 
 // Enqueue adds a task to the queue and persists it to SQLite.
@@ -37,11 +82,10 @@ func (q *TaskQueue) Enqueue(task *store.Task) error {
 		return err
 	}
 
-	// Add to in-memory channel (non-blocking)
-	select {
-	case q.ch <- task:
+	// Add to in-memory channel (non-blocking, deduplicated)
+	if pushed, already := q.tryPushLocked(task); pushed {
 		log.Printf("[INFO] Task enqueued: id=%d agent=%d type=%s", task.ID, task.AgentID, task.TaskType)
-	default:
+	} else if !already {
 		log.Printf("[WARN] Task queue full, task %d will be picked up on restart", task.ID)
 	}
 
@@ -54,14 +98,13 @@ func (q *TaskQueue) Dequeue() <-chan *store.Task {
 }
 
 // push enqueues an already-persisted task onto the in-memory channel without
-// touching the DB. Used by restart re-attach (ReattachHubHandles), which has
-// already set the task's DB status to pending. If the channel is full, the
-// pending task is still recoverable on the next scanner scan.
+// touching the DB. Used by restart re-attach (ReattachHubHandles) and serial_queue
+// wakeups, which have already ensured the task's DB status is pending. If the
+// channel is full, the pending task is still recoverable on the next scanner scan.
 func (q *TaskQueue) push(t *store.Task) {
-	select {
-	case q.ch <- t:
+	if pushed, already := q.tryPush(t); pushed {
 		log.Printf("[INFO] Task re-enqueued for re-attach: id=%d agent=%d type=%s", t.ID, t.AgentID, t.TaskType)
-	default:
+	} else if !already {
 		log.Printf("[WARN] Task queue full, re-attach task %d will be picked up by the next scanner scan", t.ID)
 	}
 }
@@ -73,15 +116,17 @@ func (q *TaskQueue) LoadPending() error {
 		return err
 	}
 
+	loaded := 0
 	for _, t := range tasks {
-		select {
-		case q.ch <- t:
-		default:
+		pushed, already := q.tryPush(t)
+		if pushed {
+			loaded++
+		} else if !already {
 			log.Printf("[WARN] Queue full, skipping pending task %d", t.ID)
 		}
 	}
 
-	log.Printf("[INFO] Loaded %d pending tasks from DB", len(tasks))
+	log.Printf("[INFO] Loaded %d pending tasks from DB (total pending=%d)", loaded, len(tasks))
 	return nil
 }
 
@@ -123,11 +168,8 @@ func (q *TaskQueue) scanPendingTasks() {
 
 	loaded := 0
 	for _, t := range tasks {
-		select {
-		case q.ch <- t:
+		if pushed, _ := q.tryPush(t); pushed {
 			loaded++
-		default:
-			// Queue full, skip
 		}
 	}
 

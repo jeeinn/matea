@@ -41,7 +41,8 @@ type Executor struct {
 	llmRegistry      *llm.Registry
 	db               *store.DB
 	sem              chan struct{}
-	retryCount       int // task_retry_count: whole-task retries after runner failure
+	retryCount       int           // task_retry_count: whole-task retries after runner failure
+	retryDelay       time.Duration // delay between retries (defaults to 5s when <= 0)
 	giteaFactory     GiteaClientFactory
 
 	// cfgMu guards the hot-reloadable agent configuration below (ReloadAgentsConfig
@@ -410,6 +411,7 @@ func (e *Executor) Start(queue *TaskQueue) {
 
 func (e *Executor) worker(queue *TaskQueue) {
 	for task := range queue.Dequeue() {
+		queue.MarkDequeued(task.ID)
 		if !e.tryAcquireAgentSlot(task) {
 			log.Printf("[INFO] Task %d deferred (agent_id=%d serial_queue busy); stays pending", task.ID, task.AgentID)
 			continue
@@ -469,11 +471,8 @@ func (e *Executor) kickNextForAgent(queue *TaskQueue, agentID int64) {
 	if next == nil {
 		return
 	}
-	select {
-	case queue.ch <- next:
+	if pushed, _ := queue.tryPush(next); pushed {
 		log.Printf("[INFO] serial_queue woke pending task %d for agent_id=%d", next.ID, agentID)
-	default:
-		// Scanner will pick it up; channel full is non-fatal.
 	}
 }
 
@@ -507,21 +506,23 @@ func (e *Executor) handleTaskPanic(task *store.Task, recovered any) {
 }
 
 func (e *Executor) execute(task *store.Task) {
-	log.Printf("[INFO] Executing task: id=%d agent=%d type=%s", task.ID, task.AgentID, task.TaskType)
-
-	// Skip tasks already terminal (e.g. reset while still queued).
-	if fresh, err := e.db.GetTask(task.ID); err == nil {
-		if fresh.Status != store.StatusPending && fresh.Status != store.StatusRunning {
-			log.Printf("[INFO] Task %d skipped (status=%s)", task.ID, fresh.Status)
-			return
-		}
+	// Atomically claim the pending task so concurrent workers / scanner ticks
+	// can never execute the same task twice or touch its sandbox directory.
+	claimed, err := e.db.ClaimPendingTask(task.ID)
+	if err != nil {
+		log.Printf("[ERROR] Task %d claim failed: %v", task.ID, err)
+		return
+	}
+	if !claimed {
+		log.Printf("[INFO] Task %d skipped (already claimed or not pending)", task.ID)
+		return
 	}
 
-	// Mark as running
+	log.Printf("[INFO] Executing task: id=%d agent=%d type=%s", task.ID, task.AgentID, task.TaskType)
+
 	now := time.Now()
-	task.Status = "running"
+	task.Status = store.StatusRunning
 	task.StartedAt = &now
-	e.db.UpdateTaskStatus(task.ID, "running", "", "")
 
 	// Load agent first so timeout can be resolved per agent/task type
 	agent, err := e.db.GetAgent(task.AgentID)
@@ -541,14 +542,26 @@ func (e *Executor) execute(task *store.Task) {
 	e.registerRunning(task, cancel)
 	defer cancel()
 
+	retryDelay := e.retryDelay
+	if retryDelay <= 0 {
+		retryDelay = 5 * time.Second
+	}
+
 	for attempt := 0; attempt <= e.retryCount; attempt++ {
 		if attempt > 0 {
+			// Re-verify DB status before retry: if externally cancelled, reset, or
+			// already terminal, stop immediately without retrying or overwriting results.
+			if fresh, getErr := e.db.GetTask(task.ID); getErr == nil && fresh.Status != store.StatusRunning {
+				log.Printf("[INFO] Task %d status changed to %q before retry %d/%d; aborting retry", task.ID, fresh.Status, attempt, e.retryCount)
+				e.unregisterRunning(task.ID)
+				return
+			}
 			if ctx.Err() != nil {
 				err = fmt.Errorf("task cancelled before retry: %w", ctx.Err())
 				break
 			}
 			log.Printf("[INFO] Retrying whole task %d (task_retry %d/%d)", task.ID, attempt, e.retryCount)
-			timer := time.NewTimer(5 * time.Second)
+			timer := time.NewTimer(retryDelay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -557,6 +570,11 @@ func (e *Executor) execute(task *store.Task) {
 			}
 			if ctx.Err() != nil {
 				break
+			}
+			if fresh, getErr := e.db.GetTask(task.ID); getErr == nil && fresh.Status != store.StatusRunning {
+				log.Printf("[INFO] Task %d status changed to %q after retry backoff %d/%d; aborting retry", task.ID, fresh.Status, attempt, e.retryCount)
+				e.unregisterRunning(task.ID)
+				return
 			}
 		}
 

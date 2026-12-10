@@ -180,6 +180,20 @@ func (db *DB) UpdateTaskStatus(id int64, status, result, errMsg string) error {
 	return nil
 }
 
+// ClaimPendingTask atomically transitions a pending task to running.
+// Returns true iff this caller won the claim (RowsAffected == 1).
+func (db *DB) ClaimPendingTask(id int64) (bool, error) {
+	res, err := db.Exec(`UPDATE tasks SET status='running', started_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'`, id)
+	if err != nil {
+		return false, fmt.Errorf("claim pending task: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("claim pending task rows affected: %w", err)
+	}
+	return n == 1, nil
+}
+
 // UpdateTaskStatusCommentID records the Gitea comment ID of the task's status
 // card. Called immediately after the card is created so later state changes
 // PATCH that same comment (and so a restart can find it again without scanning
