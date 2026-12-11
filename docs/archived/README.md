@@ -21,12 +21,14 @@
 
 | 文件 | 说明 |
 |------|------|
+| `design-20261210-cross-repo-mission-and-agent-team.md` | 跨仓 Mission / Agent Team 设计讨论长文。仍写「单仓 Assign 三件套继续可用」，与现行架构（Assign 为待删除旧路径，项目级 Git 身份 + `Co-authored-by`）冲突，已归档。开放对比与「先做 Laravel Go Spike」不是当前架构 |
+| `matea_产品演进实施计划_保留产品形态_引入_hub_后端.md` | Gitea 网关产品演进实施计划（2026-08-03 v5）。以 Assign/@ 为产品本质；Phase 1/2 已落地，产品定位已被工作台架构取代 |
 | `20260829-plan-gitsync-continuation-anchor.md` | git_sync 续写锚点开错 base 事故复盘与修复方案（F1–F5 已落地，F6 经评审否决） |
 | `20260828-plan-issue-status-card.md` | Issue 进度状态卡方案（1 任务 = 1 评论，PR 作者归属 Agent，`Fixes` → `Refs` 已落地） |
 | `20260827-plan-hub-conversation-log.md` | Hub 后端对话日志透传方案 A（已落地，复用 `debug.conversation_log.enabled`） |
 | `20260714-server-runtime-design-v4.md` | OpenCode / CodingBackend 设计（shared_path 时代；权威已由 ../HUB-BACKENDS.md 取代） |
 | `20260723-RENAME-TO-MATEA.md` | 项目更名实施梳理（已实施完成） |
-| `20260803-规划评审-Hub演进与Agent简化方案.md` | Hub 演进评审（结论已并入产品演进计划） |
+| `20260803-规划评审-Hub演进与Agent简化方案.md` | Hub 演进评审（结论曾并入产品演进计划，该计划现已归档，见上方 `matea_产品演进实施计划_保留产品形态_引入_hub_后端.md`） |
 | `20260803-TASKS.md` | v0.11.4 任务清单 |
 | `20260804-Phase1.5-plan.md` 等 Phase1.x | Phase 1.5 计划与各阶段 code review（已收官） |
 | `20260805-Phase2-plan.md` | Phase 2 实施方案（D1–D12，已执行完毕） |

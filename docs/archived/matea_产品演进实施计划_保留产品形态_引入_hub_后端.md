@@ -1,3 +1,5 @@
+> 状态：已归档。现行架构见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+
 # Matea 产品演进实施计划（精简版）
 
 > 版本：2026-08-03 v5

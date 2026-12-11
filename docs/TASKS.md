@@ -3,7 +3,9 @@
 > 更新：2026-08-21（Phase 2.5 / 2.6 已落地；Phase 3/4 经复盘砍掉远期与不相关项，仅保留贴近现状的任务）  
 > 产品边界：**Gitea 优先** · 内置 Agent 默认可用 · **可插拔 harness 执行内核**（builtin / OpenCode / Hermes） · Matea 是 Gitea 唯一写方 · 不自研 IM SDK · 不引入外部 harness SDK  
 > 核心决策：
-> - [matea_产品演进实施计划_保留产品形态_引入_hub_后端.md](matea_产品演进实施计划_保留产品形态_引入_hub_后端.md)
+> - 现行架构：[ARCHITECTURE.md](ARCHITECTURE.md)
+> - 产品演进实施计划（已被工作台架构取代，已归档）→ [archived/matea_产品演进实施计划_保留产品形态_引入_hub_后端.md](archived/matea_产品演进实施计划_保留产品形态_引入_hub_后端.md)
+> - 跨仓 Mission 设计讨论（已归档；与现行架构冲突时以 ARCHITECTURE 为准）→ [archived/design-20261210-cross-repo-mission-and-agent-team.md](archived/design-20261210-cross-repo-mission-and-agent-team.md)
 > - Phase 2 实施方案（已执行完毕，归档）→ [archived/20260805-Phase2-plan.md](archived/20260805-Phase2-plan.md)
 > - git_sync 三阶段方案（v3.1，已落地，归档）→ [archived/20260815-git-sync-3phase-plan.md](archived/20260815-git-sync-3phase-plan.md)
 > - 配置自动化细化方案（已落地，归档）→ [archived/20260814-CONFIG-AUTOMATION.md](archived/20260814-CONFIG-AUTOMATION.md)
@@ -109,8 +111,6 @@ P0–P2 → 写路径/摩擦/Bootstrap（已归档）→ PR 续作注入 review 
 | [DEPLOYMENT.md](DEPLOYMENT.md) | 部署 |
 | [HUB-BACKENDS.md](HUB-BACKENDS.md) | **Hub 后端权威文档**（git_sync 信任模型 / 接入契约 / SLO） |
 | [remote-hub-deployment-flow.md](remote-hub-deployment-flow.md) | 远端 Hub 部署流程（含实现状态横幅） |
-| [matea_产品演进实施计划_保留产品形态_引入_hub_后端.md](matea_产品演进实施计划_保留产品形态_引入_hub_后端.md) | 产品定位与演进规划 |
 | [todo-20260714-LLMProvider-可选增强.md](todo-20260714-LLMProvider-可选增强.md) | LLM 可选增强 |
 | [plan-20260831-internationalization.md](plan-20260831-internationalization.md) | 中英双语 i18n 方案（待实现） |
-| [design-20261210-cross-repo-mission-and-agent-team.md](design-20261210-cross-repo-mission-and-agent-team.md) | 工作台演进设计草案：跨仓 Mission、通用节点编排、项目共享记忆、可插拔 VCS 与 Laravel Go 底座评估 |
 | [archived/](archived/) | 历史设计、计划、评审、签核、E2E（索引见 [archived/README.md](archived/README.md)） |

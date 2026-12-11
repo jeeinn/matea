@@ -1,9 +1,11 @@
+> 状态：已归档。现行架构见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+
 # Design: Matea 工作台演进——跨仓 Mission、通用编排与 Laravel Go 底座评估
 
 > 日期：2026-12-10  
 > 状态：阶段 0 核心决策已定稿（S0-Code 实施中；部分细项保留开放对比）  
 > 范围：产品定位升维（工作台中心化 + VCS 可插拔）、跨仓 Mission 与文档真相、通用自定义 Agent 与可嵌套专家团编排、项目级记忆存储与共享版图、Dash 监控卡片、Laravel Go 底层架构替换评估  
-> 关联现状文档：[ARCHITECTURE.md](ARCHITECTURE.md) · [AGENTS.md](AGENTS.md) · [HUB-BACKENDS.md](HUB-BACKENDS.md) · [TASKS.md](TASKS.md) · 历史平台决策：[archived/20260714-coding-gateway-multi-vcs.md](archived/20260714-coding-gateway-multi-vcs.md)
+> 关联现状文档：[ARCHITECTURE.md](../ARCHITECTURE.md) · [AGENTS.md](../AGENTS.md) · [HUB-BACKENDS.md](../HUB-BACKENDS.md) · [TASKS.md](../TASKS.md) · 历史平台决策：[20260714-coding-gateway-multi-vcs.md](20260714-coding-gateway-multi-vcs.md)
 
 ---
 
@@ -23,7 +25,7 @@
 
 ### 0.2 与原「Gitea 优先」归档决策的演进关系
 
-在 [archived/20260714-coding-gateway-multi-vcs.md](archived/20260714-coding-gateway-multi-vcs.md) 中，项目曾冻结「深度做好 Gitea、暂不抽多平台 Host SPI」。该结论在「依附 Gitea 做网关」的定位下是合理的——因为彼时深度绑定了 Gitea 特有的 Admin 自动建 bot 用户、协作者供给与 Assign 触发链路。
+在 [20260714-coding-gateway-multi-vcs.md](20260714-coding-gateway-multi-vcs.md) 中，项目曾冻结「深度做好 Gitea、暂不抽多平台 Host SPI」。该结论在「依附 Gitea 做网关」的定位下是合理的——因为彼时深度绑定了 Gitea 特有的 Admin 自动建 bot 用户、协作者供给与 Assign 触发链路。
 
 当定位升维为 **Matea 作为独立工作台** 后，前提条件发生变化：
 1. 任务入口与真相转移到 Matea 内部（Mission + Dash），不再要求第三方 Git 平台具备与 Gitea 对等的 Admin 建号与 Assign 状态机能力。
@@ -396,7 +398,7 @@ flowchart LR
 ### 7.2 必须正视的风险与约束
 
 1. **0.x Beta 稳定性风险**：Laravel Go 刚于 2026 年 12 月初进入首个 Beta，官方明确提示 **1.0 前可能包含 API 与配置的 Breaking Changes**。如果现在直接把已稳定运行至 Phase 2.6 的生产主干全量重写，会面临框架升级追赶成本。
-2. **Go 工具链版本门槛**：Laravel Go 要求 **Go 1.27+**，而当前仓库 [go.mod](../go.mod) 为 `go 1.26.3`，需同步升级本地开发、CI（`.github/workflows/ci.yml`）与发布流水线（`release.yml`）。
+2. **Go 工具链版本门槛**：Laravel Go 要求 **Go 1.27+**，而当前仓库 [go.mod](../../go.mod) 为 `go 1.26.3`，需同步升级本地开发、CI（`.github/workflows/ci.yml`）与发布流水线（`release.yml`）。
 3. **部署形态权衡（单二进制 vs 多组件）**：
    - Matea 当前核心卖点之一是 `CGO_ENABLED=0` + `go:embed web/dist/*` 的**零外部依赖单二进制**。
    - Laravel Go 的 `Broadcasting` 默认依赖 Reverb（WebSocket 服务），Inertia 的 SSR 模式需要 Node 运行时。如果采用 Laravel Go，必须核实**「纯客户端渲染 Vue + 单进程内嵌/可选关闭 Broadcasting + SQLite」**的单二进制模式是否顺畅，避免把轻量工作台做重成必须配 Redis + Reverb + Node 的重型集群。
