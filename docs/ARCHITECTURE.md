@@ -2,7 +2,7 @@
 
 本文给维护者审查，也给后来的开源贡献者和小型团队：看清 **目标架构是什么**、**本分支已经写进代码但还没发布什么**、**执行内核留下什么**、**代码里仍在但必须删掉的旧路径是什么**。
 
-设计讨论的长文在 [design-20261210-cross-repo-mission-and-agent-team.md](design-20261210-cross-repo-mission-and-agent-team.md)。那份文档里的开放对比和「先做 Laravel Go Spike」不是当前架构。与本文冲突时，以本文的「已拍板」为准。Hub 写任务的操作细节仍以 [HUB-BACKENDS.md](HUB-BACKENDS.md) 为准；部署步骤见 [DEPLOYMENT.md](DEPLOYMENT.md)。仓库里若仍有页面把 Gitea Issue 上的 Assign、@提及或斜杠命令写成产品入口，那些句子描述的是下面标成待删除的旧路径。
+设计讨论的长文已归档，见 [archived/design-20261210-cross-repo-mission-and-agent-team.md](archived/design-20261210-cross-repo-mission-and-agent-team.md)。现行架构以本文为准。那份文档里的开放对比和「先做 Laravel Go Spike」不是当前架构。与本文冲突时，以本文的「已拍板」为准。Hub 写任务的操作细节仍以 [HUB-BACKENDS.md](HUB-BACKENDS.md) 为准；部署步骤见 [DEPLOYMENT.md](DEPLOYMENT.md)。仓库里若仍有页面把 Gitea Issue 上的 Assign、@提及或斜杠命令写成产品入口，那些句子描述的是下面标成待删除的旧路径。
 
 ## 0. 一句话定位与读者指南
 
