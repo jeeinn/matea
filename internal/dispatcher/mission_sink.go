@@ -9,6 +9,7 @@ import (
 
 // MissionDocSink 将无外部 Gitea Issue 的 Mission 任务结果写回 mission_documents
 // 版本化文档库，并同步推进 Mission 状态（供 Dash 卡片实时展示）。
+// 若 Mission 已是 completed 或 canceled，只追加文档版本，不再把状态刷回 waiting_approval。
 type MissionDocSink struct {
 	db *store.DB
 }
@@ -76,7 +77,8 @@ func (s *MissionDocSink) WriteResult(task *store.Task) error {
 	}
 	// P0 自由模式（NodeRunID == 0）：直接推入待人类审阅状态；
 	// P1 Pipeline 模式（NodeRunID > 0）：由 Executor onComplete → Dispatcher 推进至下一个流程节点。
-	if task.NodeRunID == 0 {
+	// 已完成 / 已取消的 Mission 只保留新文档版本，避免后到的任务结果把状态刷回 waiting_approval。
+	if task.NodeRunID == 0 && !s.missionSealed(task.MissionID) {
 		if err := s.db.UpdateMissionStatus(task.MissionID, store.MissionStatusWaitingApproval, "review_brief"); err != nil {
 			return fmt.Errorf("advance mission status: %w", err)
 		}
@@ -84,15 +86,26 @@ func (s *MissionDocSink) WriteResult(task *store.Task) error {
 	return nil
 }
 
+func (s *MissionDocSink) missionSealed(missionID int64) bool {
+	if s.db == nil || missionID <= 0 {
+		return false
+	}
+	mission, err := s.db.GetMission(missionID)
+	if err != nil || mission == nil {
+		return false
+	}
+	return missionStatusSealed(mission.Status)
+}
+
 func (s *MissionDocSink) WriteFailure(task *store.Task, taskErr error) error {
-	if s.db == nil || task == nil || task.MissionID <= 0 {
+	if s.db == nil || task == nil || task.MissionID <= 0 || s.missionSealed(task.MissionID) {
 		return nil
 	}
 	return s.db.UpdateMissionStatus(task.MissionID, store.MissionStatusBlocked, "analyze_failed")
 }
 
 func (s *MissionDocSink) WritePartialFailure(task *store.Task, wbErr error) error {
-	if s.db == nil || task == nil || task.MissionID <= 0 {
+	if s.db == nil || task == nil || task.MissionID <= 0 || s.missionSealed(task.MissionID) {
 		return nil
 	}
 	return s.db.UpdateMissionStatus(task.MissionID, store.MissionStatusBlocked, "writeback_failed")
@@ -100,13 +113,16 @@ func (s *MissionDocSink) WritePartialFailure(task *store.Task, wbErr error) erro
 
 // EnqueueMissionAnalyze 将指定 Mission 的跨仓只读分析任务入队执行，
 // 同步把 Mission 状态推进至 running / analyze。
-func (d *Dispatcher) EnqueueMissionAnalyze(missionID, agentID int64, extraPrompt string) (*store.Task, error) {
+func (d *Dispatcher) EnqueueMissionAnalyze(missionID, agentID int64, extraPrompt string, force bool) (*store.Task, error) {
 	if d.db == nil || d.queue == nil {
 		return nil, fmt.Errorf("dispatcher not initialized")
 	}
 	mission, err := d.db.GetMission(missionID)
 	if err != nil {
 		return nil, fmt.Errorf("load mission: %w", err)
+	}
+	if err := guardMissionStart(mission.Status, force); err != nil {
+		return nil, err
 	}
 	if _, err := d.db.GetAgent(agentID); err != nil {
 		return nil, fmt.Errorf("load agent %d: %w", agentID, err)

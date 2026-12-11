@@ -26,27 +26,51 @@
         <div class="actions-row">
           <el-button size="small" @click="loadDetail">刷新</el-button>
           <el-button
-            v-if="mission.team_id > 0 && mission.status === 'draft'"
+            v-if="mission.status === 'completed'"
             size="small"
             type="primary"
-            :loading="starting"
-            @click="startTeamPipeline"
+            :loading="resetting"
+            @click="resetMission"
           >
-            启动研发流
+            重新开启（重置为草稿）
           </el-button>
-          <el-button size="small" :type="mission.team_id > 0 ? 'default' : 'primary'" @click="showAnalyzeDialog = true">
-            发起跨仓分析
-          </el-button>
-          <el-button
-            v-if="mission.status === 'waiting_approval'"
-            size="small"
-            type="success"
-            :loading="approving"
-            @click="approveMission"
-          >
-            {{ hasPipeline ? '放行审批节点' : '审批通过并完成' }}
-          </el-button>
-          <el-button size="small" type="warning" plain @click="openDispatchWorkItems">派发分仓研发</el-button>
+          <template v-else>
+            <el-button
+              v-if="mission.team_id > 0 && mission.status === 'draft'"
+              size="small"
+              type="primary"
+              :loading="starting"
+              @click="startTeamPipeline"
+            >
+              启动研发流
+            </el-button>
+            <el-tooltip :disabled="!analyzeLockedReason" :content="analyzeLockedReason" placement="top">
+              <span class="action-tip">
+                <el-button
+                  size="small"
+                  :type="mission.team_id > 0 ? 'default' : 'primary'"
+                  :disabled="!!analyzeLockedReason"
+                  @click="showAnalyzeDialog = true"
+                >
+                  发起跨仓分析
+                </el-button>
+              </span>
+            </el-tooltip>
+            <el-button
+              v-if="mission.status === 'waiting_approval'"
+              size="small"
+              type="success"
+              :loading="approving"
+              @click="approveMission"
+            >
+              {{ hasPipeline ? '放行审批节点' : '审批通过并完成' }}
+            </el-button>
+            <el-tooltip :disabled="!dispatchLockedReason" :content="dispatchLockedReason" placement="top">
+              <span class="action-tip">
+                <el-button size="small" type="warning" plain :disabled="!!dispatchLockedReason" @click="openDispatchWorkItems">派发分仓研发</el-button>
+              </span>
+            </el-tooltip>
+          </template>
           <el-button size="small" type="success" plain :loading="consolidating" @click="triggerConsolidation">
             触发记忆整理
           </el-button>
@@ -90,7 +114,11 @@
           <span>分仓交付面板（Work Items）</span>
           <div class="actions-row">
             <span class="text-muted">共 {{ workItems.length }} 个子仓交付</span>
-            <el-button size="small" type="primary" plain @click="openDispatchWorkItems">派发分仓研发</el-button>
+            <el-tooltip :disabled="!dispatchLockedReason" :content="dispatchLockedReason" placement="top">
+              <span class="action-tip">
+                <el-button size="small" type="primary" plain :disabled="!!dispatchLockedReason" @click="openDispatchWorkItems">派发分仓研发</el-button>
+              </span>
+            </el-tooltip>
           </div>
         </div>
       </template>
@@ -302,7 +330,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
 
 const route = useRoute()
@@ -322,6 +350,7 @@ const activeDocKey = ref('')
 const showAnalyzeDialog = ref(false)
 const starting = ref(false)
 const approving = ref(false)
+const resetting = ref(false)
 const consolidating = ref(false)
 const analyzeForm = ref({ agent_id: null, extra_prompt: '' })
 
@@ -347,6 +376,16 @@ const teamSnapshot = computed(() => {
 
 const hasPipeline = computed(() => !!(teamSnapshot.value?.nodes?.length > 0))
 
+const busyReason = '当前 Mission 正在执行或待审批，请先完成或重置'
+const completedReason = 'Mission 已完成，请先重新开启（重置为草稿）'
+const analyzeLockedReason = computed(() => {
+  const s = mission.value?.status
+  if (s === 'running' || s === 'waiting_approval') return busyReason
+  if (s === 'completed') return completedReason
+  return ''
+})
+const dispatchLockedReason = computed(() => analyzeLockedReason.value)
+
 const statusMap = {
   draft: { label: '草稿', type: 'info' },
   running: { label: '执行中', type: 'primary' },
@@ -360,11 +399,11 @@ const statusLabel = (s) => statusMap[s]?.label || s
 const statusType = (s) => statusMap[s]?.type || 'info'
 const taskStatusType = (s) => ({ pending: 'warning', running: 'primary', success: 'success', partial: 'warning', failed: 'danger' }[s] || 'info')
 const nodeTypeLabel = (t) => ({ single_agent: '单 Agent', human_gate: '人工门禁', parallel_work_items: '分仓并行开发' }[t] || t)
-const nodeRunStatusLabel = (s) => ({ pending: '待执行', running: '运行中', waiting_approval: '待审批', succeeded: '已完成', failed: '失败', rejected: '已打回' }[s] || s)
-const nodeRunTagType = (s) => ({ pending: 'info', running: 'primary', waiting_approval: 'warning', succeeded: 'success', failed: 'danger', rejected: 'danger' }[s] || 'info')
-const nodeRunTimelineType = (s) => ({ running: 'primary', waiting_approval: 'warning', succeeded: 'success', failed: 'danger', rejected: 'danger' }[s] || 'info')
-const workItemStatusLabel = (s) => ({ pending: '待派发', running: '开发中', pr_opened: '已提 PR', merged: '已合并', failed: '失败' }[s] || s)
-const workItemStatusType = (s) => ({ pending: 'info', running: 'primary', pr_opened: 'success', merged: 'success', failed: 'danger' }[s] || 'info')
+const nodeRunStatusLabel = (s) => ({ pending: '待执行', running: '运行中', waiting_approval: '待审批', succeeded: '已完成', failed: '失败', rejected: '已打回', canceled: '已归档' }[s] || s)
+const nodeRunTagType = (s) => ({ pending: 'info', running: 'primary', waiting_approval: 'warning', succeeded: 'success', failed: 'danger', rejected: 'danger', canceled: 'info' }[s] || 'info')
+const nodeRunTimelineType = (s) => ({ running: 'primary', waiting_approval: 'warning', succeeded: 'success', failed: 'danger', rejected: 'danger', canceled: 'info' }[s] || 'info')
+const workItemStatusLabel = (s) => ({ pending: '待派发', running: '开发中', pr_opened: '已提 PR', merged: '已合并', failed: '失败', canceled: '已归档' }[s] || s)
+const workItemStatusType = (s) => ({ pending: 'info', running: 'primary', pr_opened: 'success', merged: 'success', failed: 'danger', canceled: 'info' }[s] || 'info')
 const consolidationTagType = (s) => ({ pending_review: 'warning', applied: 'success', rejected: 'info', failed: 'danger' }[s] || 'info')
 
 const formatDate = (d) => (d ? new Date(d).toLocaleString('zh-CN') : '')
@@ -433,6 +472,28 @@ const submitStartAnalyze = async () => {
     ElMessage.error(e.message || '启动失败')
   } finally {
     starting.value = false
+  }
+}
+
+const resetMission = async () => {
+  try {
+    await ElMessageBox.confirm(
+      '将把 Mission 重置为草稿，并归档当前节点执行记录与分仓任务。确认后才可以再次启动。',
+      '重新开启',
+      { type: 'warning', confirmButtonText: '重置为草稿', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  resetting.value = true
+  try {
+    await api.post(`/missions/${mission.value.id}/reset`, {})
+    ElMessage.success('已重置为草稿，可以重新启动')
+    await loadDetail()
+  } catch (e) {
+    ElMessage.error(e.message || '重置失败')
+  } finally {
+    resetting.value = false
   }
 }
 
@@ -581,6 +642,9 @@ onMounted(async () => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.action-tip {
+  display: inline-flex;
 }
 .card-header {
   display: flex;

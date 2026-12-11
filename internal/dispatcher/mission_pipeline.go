@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -9,6 +10,55 @@ import (
 
 	"github.com/jeeinn/matea/internal/store"
 )
+
+const (
+	msgMissionBusy      = "当前 Mission 正在执行或待审批，请先完成或重置"
+	msgMissionCompleted = "当前 Mission 已完成，请先重置为草稿或传入 force=true 后再操作"
+)
+
+// MissionConflictError 表示 Mission 状态机拒绝了重复启动或对已完成任务的写操作。
+// API 层将其映射为 HTTP 409。
+type MissionConflictError struct {
+	Message string
+}
+
+func (e *MissionConflictError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// IsMissionConflict 报告 err 是否为状态机冲突。
+func IsMissionConflict(err error) bool {
+	var target *MissionConflictError
+	return errors.As(err, &target)
+}
+
+func missionStatusSealed(status string) bool {
+	return status == store.MissionStatusCompleted || status == store.MissionStatusCanceled
+}
+
+func guardMissionStart(status string, force bool) error {
+	switch status {
+	case store.MissionStatusRunning, store.MissionStatusWaitingApproval:
+		return &MissionConflictError{Message: msgMissionBusy}
+	case store.MissionStatusCompleted:
+		if force {
+			return nil
+		}
+		return &MissionConflictError{Message: msgMissionCompleted}
+	default:
+		return nil
+	}
+}
+
+func guardMissionCompleted(status string, force bool) error {
+	if status == store.MissionStatusCompleted && !force {
+		return &MissionConflictError{Message: msgMissionCompleted}
+	}
+	return nil
+}
 
 // TeamSnapshot 表示 Mission 启动瞬间固化的 Team 流程节点与项目仓库映射快照，
 // 避免后续修改 Team 模板导致在途 Mission 状态漂移。
@@ -57,13 +107,16 @@ func parseRepoBindings(raw string) map[string]string {
 // StartMission 启动指定 Mission：
 //   - 若绑定了 TeamID > 0：固化不可变 team_snapshot，创建首个 mission_node_runs 并按节点类型驱动执行；
 //   - 若 TeamID == 0：兼容 P0 自由模式，直接走 EnqueueMissionAnalyze。
-func (d *Dispatcher) StartMission(missionID, overrideAgentID int64, extraPrompt string) (*store.Mission, *store.Task, error) {
+func (d *Dispatcher) StartMission(missionID, overrideAgentID int64, extraPrompt string, force bool) (*store.Mission, *store.Task, error) {
 	if d.db == nil || d.queue == nil {
 		return nil, nil, fmt.Errorf("dispatcher not initialized")
 	}
 	mission, err := d.db.GetMission(missionID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load mission: %w", err)
+	}
+	if err := guardMissionStart(mission.Status, force); err != nil {
+		return nil, nil, err
 	}
 
 	// P0 自由模式兼容
@@ -75,7 +128,7 @@ func (d *Dispatcher) StartMission(missionID, overrideAgentID int64, extraPrompt 
 		if agentID <= 0 {
 			return nil, nil, fmt.Errorf("agent_id is required when mission has no bound team")
 		}
-		task, err := d.EnqueueMissionAnalyze(missionID, agentID, extraPrompt)
+		task, err := d.EnqueueMissionAnalyze(missionID, agentID, extraPrompt, force)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -129,13 +182,16 @@ func (d *Dispatcher) StartMission(missionID, overrideAgentID int64, extraPrompt 
 // ApproveMissionNode 放行当前待审 human_gate 节点并推进至下一节点；
 // 若下一节点为 parallel_work_items，按 workItems（或自动根据项目仓库与 repo_bindings 生成）派发分仓写 PR 任务。
 // 兼容 P0 无 TeamSnapshot 场景：直接标记 completed 并异步触发记忆整理。
-func (d *Dispatcher) ApproveMissionNode(missionID int64, workItems []WorkItemSpec) (*store.Mission, []*store.MissionWorkItem, error) {
+func (d *Dispatcher) ApproveMissionNode(missionID int64, workItems []WorkItemSpec, force bool) (*store.Mission, []*store.MissionWorkItem, error) {
 	if d.db == nil {
 		return nil, nil, fmt.Errorf("dispatcher not initialized")
 	}
 	mission, err := d.db.GetMission(missionID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load mission: %w", err)
+	}
+	if err := guardMissionCompleted(mission.Status, force); err != nil {
+		return nil, nil, err
 	}
 
 	snap, _ := parseTeamSnapshot(mission.TeamSnapshot)
@@ -206,13 +262,16 @@ func (d *Dispatcher) ApproveMissionNode(missionID int64, workItems []WorkItemSpe
 }
 
 // DispatchMissionWorkItems 显式为指定 Mission 派发分仓写 PR 子任务（可用于手工触发或重派）。
-func (d *Dispatcher) DispatchMissionWorkItems(missionID int64, workItems []WorkItemSpec) ([]*store.MissionWorkItem, error) {
+func (d *Dispatcher) DispatchMissionWorkItems(missionID int64, workItems []WorkItemSpec, force bool) ([]*store.MissionWorkItem, error) {
 	if d.db == nil || d.queue == nil {
 		return nil, fmt.Errorf("dispatcher not initialized")
 	}
 	mission, err := d.db.GetMission(missionID)
 	if err != nil {
 		return nil, fmt.Errorf("load mission: %w", err)
+	}
+	if err := guardMissionCompleted(mission.Status, force); err != nil {
+		return nil, err
 	}
 	snap, _ := parseTeamSnapshot(mission.TeamSnapshot)
 
@@ -251,6 +310,45 @@ func (d *Dispatcher) DispatchMissionWorkItems(missionID int64, workItems []WorkI
 		return nil, err
 	}
 	return dispatched, nil
+}
+
+// ResetMission 把 Mission 置回 draft，并把当前 node_runs 与 work_items 归档为 canceled。
+// 已完成的 Mission 必须先重置（或显式 force=true）才能再次启动。
+func (d *Dispatcher) ResetMission(missionID int64) (*store.Mission, error) {
+	if d.db == nil {
+		return nil, fmt.Errorf("dispatcher not initialized")
+	}
+	if _, err := d.db.GetMission(missionID); err != nil {
+		return nil, fmt.Errorf("load mission: %w", err)
+	}
+	runs, err := d.db.ListMissionNodeRuns(missionID)
+	if err != nil {
+		return nil, err
+	}
+	for _, run := range runs {
+		if run == nil || run.Status == store.NodeRunStatusCanceled {
+			continue
+		}
+		if err := d.db.UpdateMissionNodeRunStatus(run.ID, store.NodeRunStatusCanceled, "Mission 已重置，节点已归档", ""); err != nil {
+			return nil, err
+		}
+	}
+	items, err := d.db.ListMissionWorkItems(missionID)
+	if err != nil {
+		return nil, err
+	}
+	for _, wi := range items {
+		if wi == nil || wi.Status == store.WorkItemStatusCanceled {
+			continue
+		}
+		if err := d.db.UpdateMissionWorkItemStatus(wi.ID, store.WorkItemStatusCanceled, "", 0, ""); err != nil {
+			return nil, err
+		}
+	}
+	if err := d.db.UpdateMissionStatus(missionID, store.MissionStatusDraft, ""); err != nil {
+		return nil, err
+	}
+	return d.db.GetMission(missionID)
 }
 
 func (d *Dispatcher) startPipelineNode(
@@ -542,6 +640,9 @@ func (d *Dispatcher) handleMissionTaskFailed(task *store.Task) {
 	}
 
 	if task.NodeRunID > 0 {
+		if m, mErr := d.db.GetMission(task.MissionID); mErr == nil && m != nil && missionStatusSealed(m.Status) {
+			return
+		}
 		nodeRun, err := d.db.GetMissionNodeRun(task.NodeRunID)
 		if err != nil {
 			return
@@ -583,6 +684,9 @@ func (d *Dispatcher) reconcileParallelNodeRun(missionID, nodeRunID int64) {
 	if failedCount > 0 {
 		errMsg := fmt.Sprintf("%d/%d 个分仓交付失败", failedCount, len(items))
 		_ = d.db.UpdateMissionNodeRunStatus(nodeRunID, store.NodeRunStatusFailed, strings.Join(prRefs, ", "), errMsg)
+		if m, mErr := d.db.GetMission(missionID); mErr == nil && m != nil && missionStatusSealed(m.Status) {
+			return
+		}
 		_ = d.db.UpdateMissionStatus(missionID, store.MissionStatusBlocked, nodeRun.NodeKey)
 		return
 	}
@@ -595,6 +699,10 @@ func (d *Dispatcher) reconcileParallelNodeRun(missionID, nodeRunID int64) {
 func (d *Dispatcher) advanceMissionAfterNodeRun(missionID int64, completedNodeKey string) {
 	mission, err := d.db.GetMission(missionID)
 	if err != nil {
+		return
+	}
+	// 后到的节点结果不能把已完成 / 已取消的 Mission 重新推进（例如刷回 waiting_approval）。
+	if missionStatusSealed(mission.Status) {
 		return
 	}
 	snap, _ := parseTeamSnapshot(mission.TeamSnapshot)

@@ -77,16 +77,24 @@ type FuncCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// ResponseFormat 请求 OpenAI 兼容的结构化输出（json_object / json_schema）。
+// 仅当目标供应商明确支持时才设置。SenseNova 等网关遇到不认识的
+// response_format 会返回空 body，下游 json.Unmarshal 会报 unexpected end of JSON input。
+type ResponseFormat struct {
+	Type string `json:"type"`
+}
+
 // ChatRequest is the request payload for chat completion.
 type ChatRequest struct {
-	Model            string    `json:"model"`
-	Messages         []Message `json:"messages"`
-	Tools            []Tool    `json:"tools,omitempty"`
-	MaxTokens        int       `json:"max_tokens"`
-	Temperature      float64   `json:"temperature"`
-	TopP             float64   `json:"top_p,omitempty"`
-	FrequencyPenalty float64   `json:"frequency_penalty,omitempty"`
-	PresencePenalty  float64   `json:"presence_penalty,omitempty"`
+	Model            string          `json:"model"`
+	Messages         []Message       `json:"messages"`
+	Tools            []Tool          `json:"tools,omitempty"`
+	MaxTokens        int             `json:"max_tokens"`
+	Temperature      float64         `json:"temperature"`
+	TopP             float64         `json:"top_p,omitempty"`
+	FrequencyPenalty float64         `json:"frequency_penalty,omitempty"`
+	PresencePenalty  float64         `json:"presence_penalty,omitempty"`
+	ResponseFormat   *ResponseFormat `json:"response_format,omitempty"`
 }
 
 // ChatResponse is the response from chat completion.

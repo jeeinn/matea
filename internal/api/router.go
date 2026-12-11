@@ -170,6 +170,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/missions", h.authorizeWrap(h.createMission))
 	mux.HandleFunc("GET /api/missions/{id}", h.authorizeWrap(h.getMission))
 	mux.HandleFunc("POST /api/missions/{id}/start", h.authorizeWrap(h.startMission))
+	mux.HandleFunc("POST /api/missions/{id}/reset", h.authorizeWrap(h.resetMission))
 	mux.HandleFunc("POST /api/missions/{id}/approve", h.authorizeWrap(h.approveMission))
 	mux.HandleFunc("POST /api/missions/{id}/work-items/dispatch", h.authorizeWrap(h.dispatchMissionWorkItems))
 	mux.HandleFunc("POST /api/missions/{id}/consolidate", h.authorizeWrap(h.triggerMissionConsolidation))

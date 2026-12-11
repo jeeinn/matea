@@ -199,6 +199,9 @@ func generateConsolidationProposalsLLM(
 	userPrompt.WriteString(`请输出严格 JSON 数组（不要输出额外解释），每项格式：
 [{"op":"ADD|SUPERSEDE","page_key":"如 episodic/mission-1 或 core/auth","tier":"core|procedural|episodic|artifacts","title":"标题","summary":"一句话L0摘要","content_md":"Markdown正文","tags":["标签1","标签2"],"source_refs":["repo#PR"],"reason":"为何需要沉淀"}]`)
 
+	// 不设置 ResponseFormat。SenseNova 等 OpenAI 兼容网关不支持
+	// response_format=json_object 时会返回空 body，json.Unmarshal 报 unexpected end of JSON input。
+	// 输出格式只靠提示词约束，解析侧用 extractJSONArray 兼容 markdown fence 与单个对象。
 	resp, err := provider.ChatCompletion(ctx, &llm.ChatRequest{
 		Model: model,
 		Messages: []llm.Message{
@@ -215,28 +218,83 @@ func generateConsolidationProposalsLLM(
 }
 
 func parseMemoryProposalsJSON(raw string) ([]store.MemoryProposal, error) {
-	s := strings.TrimSpace(raw)
-	// Strip optional markdown code fences
-	if idx := strings.Index(s, "```"); idx >= 0 {
-		s = s[idx+3:]
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-			s = s[nl+1:]
-		}
-		if end := strings.LastIndex(s, "```"); end >= 0 {
-			s = s[:end]
-		}
-		s = strings.TrimSpace(s)
+	s := extractJSONArray(raw)
+	var proposals []store.MemoryProposal
+	if err := json.Unmarshal([]byte(s), &proposals); err != nil {
+		return nil, fmt.Errorf("decode proposals JSON: %w; raw=%q", err, rawPreview(raw, 200))
+	}
+	return proposals, nil
+}
+
+// extractJSONArray 从模型原文中抽出 JSON 数组：
+// 去掉 markdown code fence，截取第一个 '[' 到最后一个 ']'；
+// 若只有单个 {...} 对象，则包成数组。无法识别时返回去空白后的原文。
+func extractJSONArray(raw string) string {
+	s := strings.TrimSpace(stripMarkdownFences(raw))
+	if s == "" {
+		return ""
 	}
 	if start := strings.IndexByte(s, '['); start >= 0 {
 		if end := strings.LastIndexByte(s, ']'); end > start {
-			s = s[start : end+1]
+			return strings.TrimSpace(s[start : end+1])
 		}
 	}
-	var proposals []store.MemoryProposal
-	if err := json.Unmarshal([]byte(s), &proposals); err != nil {
-		return nil, fmt.Errorf("decode proposals JSON: %w", err)
+	if start := strings.IndexByte(s, '{'); start >= 0 {
+		if end := strings.LastIndexByte(s, '}'); end > start {
+			return "[" + strings.TrimSpace(s[start:end+1]) + "]"
+		}
 	}
-	return proposals, nil
+	return s
+}
+
+func stripMarkdownFences(s string) string {
+	if !strings.Contains(s, "```") {
+		return s
+	}
+	var b strings.Builder
+	rest := s
+	for {
+		i := strings.Index(rest, "```")
+		if i < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:i])
+		rest = rest[i+3:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			tag := strings.TrimSpace(rest[:nl])
+			if isFenceLanguage(tag) {
+				rest = rest[nl+1:]
+			}
+		}
+	}
+	return b.String()
+}
+
+func isFenceLanguage(tag string) bool {
+	if tag == "" {
+		return true
+	}
+	for _, r := range tag {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-' || r == '_' || r == '+':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func rawPreview(s string, n int) string {
+	if n <= 0 || s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }
 
 func buildFallbackConsolidationProposals(mission *store.Mission, docs []*store.MissionDocument, workItems []*store.MissionWorkItem) []store.MemoryProposal {

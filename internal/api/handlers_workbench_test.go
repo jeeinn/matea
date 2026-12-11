@@ -22,23 +22,27 @@ type fakeMissionController struct {
 	calledAgentID   int64
 }
 
-func (f *fakeMissionController) EnqueueMissionAnalyze(missionID, agentID int64, _ string) (*store.Task, error) {
+func (f *fakeMissionController) EnqueueMissionAnalyze(missionID, agentID int64, _ string, _ bool) (*store.Task, error) {
 	f.calledMissionID = missionID
 	f.calledAgentID = agentID
 	return &store.Task{ID: 99, MissionID: missionID, AgentID: agentID, TaskType: "mission_analyze", Status: store.StatusPending}, nil
 }
 
-func (f *fakeMissionController) StartMission(missionID, overrideAgentID int64, extraPrompt string) (*store.Mission, *store.Task, error) {
-	t, err := f.EnqueueMissionAnalyze(missionID, overrideAgentID, extraPrompt)
+func (f *fakeMissionController) StartMission(missionID, overrideAgentID int64, extraPrompt string, force bool) (*store.Mission, *store.Task, error) {
+	t, err := f.EnqueueMissionAnalyze(missionID, overrideAgentID, extraPrompt, force)
 	return &store.Mission{ID: missionID, Status: store.MissionStatusRunning}, t, err
 }
 
-func (f *fakeMissionController) ApproveMissionNode(missionID int64, _ []dispatcher.WorkItemSpec) (*store.Mission, []*store.MissionWorkItem, error) {
+func (f *fakeMissionController) ApproveMissionNode(missionID int64, _ []dispatcher.WorkItemSpec, _ bool) (*store.Mission, []*store.MissionWorkItem, error) {
 	return &store.Mission{ID: missionID, Status: store.MissionStatusCompleted, CurrentNodeKey: "done"}, nil, nil
 }
 
-func (f *fakeMissionController) DispatchMissionWorkItems(_ int64, _ []dispatcher.WorkItemSpec) ([]*store.MissionWorkItem, error) {
+func (f *fakeMissionController) DispatchMissionWorkItems(_ int64, _ []dispatcher.WorkItemSpec, _ bool) ([]*store.MissionWorkItem, error) {
 	return nil, nil
+}
+
+func (f *fakeMissionController) ResetMission(missionID int64) (*store.Mission, error) {
+	return &store.Mission{ID: missionID, Status: store.MissionStatusDraft}, nil
 }
 
 func (f *fakeMissionController) ConsolidateMissionMemories(_ context.Context, missionID int64) (*store.MemoryConsolidationRun, error) {

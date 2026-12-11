@@ -118,7 +118,7 @@ func TestMissionPipelineEndToEndWithWorkItemsAndConsolidation(t *testing.T) {
 	defer d.Shutdown()
 
 	// Step 1: StartMission freezes snapshot and dispatches node 0 (architect_analyze)
-	startedMission, analyzeTask, err := d.StartMission(mission.ID, 0, "聚焦接口契约")
+	startedMission, analyzeTask, err := d.StartMission(mission.ID, 0, "聚焦接口契约", false)
 	require.NoError(t, err)
 	require.NotNil(t, analyzeTask)
 	assert.Equal(t, store.MissionStatusRunning, startedMission.Status)
@@ -143,7 +143,7 @@ func TestMissionPipelineEndToEndWithWorkItemsAndConsolidation(t *testing.T) {
 	assert.Contains(t, briefDoc.ContentMD, "/oidc/callback")
 
 	// Step 2: Approve human_gate -> auto-dispatches parallel_work_items for both repos using repo_bindings
-	approvedMission, workItems, err := d.ApproveMissionNode(mission.ID, nil)
+	approvedMission, workItems, err := d.ApproveMissionNode(mission.ID, nil, false)
 	require.NoError(t, err)
 	assert.Equal(t, store.MissionStatusRunning, approvedMission.Status)
 	assert.Equal(t, "parallel_dev", approvedMission.CurrentNodeKey)
@@ -241,7 +241,7 @@ func TestWorkItemFailureBlocksMissionAndConsolidatorRespectsPinnedMemory(t *test
 
 	items, err := d.DispatchMissionWorkItems(mission.ID, []WorkItemSpec{
 		{Repo: "acme/svc", AgentID: coder.ID, Intent: "修复接口"},
-	})
+	}, false)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 

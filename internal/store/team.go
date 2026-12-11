@@ -29,12 +29,14 @@ const (
 	NodeRunStatusSucceeded       = "succeeded"
 	NodeRunStatusFailed          = "failed"
 	NodeRunStatusRejected        = "rejected"
+	NodeRunStatusCanceled        = "canceled"
 
 	WorkItemStatusPending  = "pending"
 	WorkItemStatusRunning  = "running"
 	WorkItemStatusPROpened = "pr_opened"
 	WorkItemStatusMerged   = "merged"
 	WorkItemStatusFailed   = "failed"
+	WorkItemStatusCanceled = "canceled"
 )
 
 // WorkflowNode 定义 Team 工作流中的单个编排节点。
@@ -430,7 +432,7 @@ func (db *DB) UpdateMissionNodeRunStatus(id int64, status, summary, errMsg strin
 		summary = CASE WHEN ? != '' THEN ? ELSE summary END,
 		error = ?,
 		started_at = CASE WHEN ? IN ('running', 'waiting_approval') AND started_at IS NULL THEN CURRENT_TIMESTAMP ELSE started_at END,
-		finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'rejected') THEN CURRENT_TIMESTAMP ELSE finished_at END
+		finished_at = CASE WHEN ? IN ('succeeded', 'failed', 'rejected', 'canceled') THEN CURRENT_TIMESTAMP ELSE finished_at END
 		WHERE id = ?`,
 		status, summary, summary, errMsg, status, status, id)
 	if err != nil {

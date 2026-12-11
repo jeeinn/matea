@@ -309,12 +309,13 @@ func (h *Handler) dispatchMissionWorkItems(w http.ResponseWriter, r *http.Reques
 	}
 	var req struct {
 		WorkItems []dispatcher.WorkItemSpec `json:"work_items"`
+		Force     bool                      `json:"force"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	items, err := h.missionCtrl.DispatchMissionWorkItems(id, req.WorkItems)
+	items, err := h.missionCtrl.DispatchMissionWorkItems(id, req.WorkItems, req.Force)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeMissionCtrlError(w, err)
 		return
 	}
 	if items == nil {

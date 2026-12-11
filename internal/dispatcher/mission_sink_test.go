@@ -71,3 +71,47 @@ func TestMissionDocSinkWritesVersionedDocAndAdvancesMission(t *testing.T) {
 	assert.Equal(t, store.MissionStatusBlocked, blockedMission.Status)
 	assert.Equal(t, "analyze_failed", blockedMission.CurrentNodeKey)
 }
+
+func TestMissionDocSinkDoesNotRegressCompletedOrCanceled(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	agent := createTestAgent(t, db)
+	proj := &store.Project{Name: "已完成项目", Slug: "done-proj", Kind: store.ProjectKindSoftware}
+	require.NoError(t, db.CreateProject(proj))
+
+	sink := NewMissionDocSink(db)
+	for _, status := range []string{store.MissionStatusCompleted, store.MissionStatusCanceled} {
+		mission := &store.Mission{
+			Title:     "已结束的 Mission " + status,
+			ProjectID: proj.ID,
+			Status:    status,
+		}
+		require.NoError(t, db.CreateMission(mission))
+		require.NoError(t, db.UpdateMissionStatus(mission.ID, status, "done"))
+
+		err := sink.WriteResult(&store.Task{
+			AgentID:    agent.ID,
+			TaskType:   "mission_analyze",
+			Result:     "## 后到的分析结果\n不应把状态刷回待审批",
+			MissionID:  mission.ID,
+			OutputSink: store.OutputSinkMissionDoc,
+		})
+		require.NoError(t, err)
+
+		got, err := db.GetMission(mission.ID)
+		require.NoError(t, err)
+		assert.Equal(t, status, got.Status, "sealed status must stay")
+		assert.Equal(t, "done", got.CurrentNodeKey)
+
+		doc, err := db.GetActiveMissionDocument(mission.ID, "shared_brief")
+		require.NoError(t, err)
+		require.NotNil(t, doc)
+		assert.Contains(t, doc.ContentMD, "后到的分析结果")
+
+		require.NoError(t, sink.WriteFailure(&store.Task{MissionID: mission.ID}, errors.New("late failure")))
+		afterFail, err := db.GetMission(mission.ID)
+		require.NoError(t, err)
+		assert.Equal(t, status, afterFail.Status)
+	}
+}

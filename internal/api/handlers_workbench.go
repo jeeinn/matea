@@ -14,13 +14,22 @@ import (
 
 // MissionController 定义工作台触发跨仓 Mission 执行、研发流推进与记忆整理所需的窄接口，由 dispatcher.Dispatcher 实现。
 type MissionController interface {
-	EnqueueMissionAnalyze(missionID, agentID int64, extraPrompt string) (*store.Task, error)
-	StartMission(missionID, overrideAgentID int64, extraPrompt string) (*store.Mission, *store.Task, error)
-	ApproveMissionNode(missionID int64, workItems []dispatcher.WorkItemSpec) (*store.Mission, []*store.MissionWorkItem, error)
-	DispatchMissionWorkItems(missionID int64, workItems []dispatcher.WorkItemSpec) ([]*store.MissionWorkItem, error)
+	EnqueueMissionAnalyze(missionID, agentID int64, extraPrompt string, force bool) (*store.Task, error)
+	StartMission(missionID, overrideAgentID int64, extraPrompt string, force bool) (*store.Mission, *store.Task, error)
+	ApproveMissionNode(missionID int64, workItems []dispatcher.WorkItemSpec, force bool) (*store.Mission, []*store.MissionWorkItem, error)
+	DispatchMissionWorkItems(missionID int64, workItems []dispatcher.WorkItemSpec, force bool) ([]*store.MissionWorkItem, error)
+	ResetMission(missionID int64) (*store.Mission, error)
 	ConsolidateMissionMemories(ctx context.Context, missionID int64) (*store.MemoryConsolidationRun, error)
 	ApproveMemoryConsolidation(runID, reviewerID int64) (*store.MemoryConsolidationRun, error)
 	RejectMemoryConsolidation(runID, reviewerID int64) (*store.MemoryConsolidationRun, error)
+}
+
+func writeMissionCtrlError(w http.ResponseWriter, err error) {
+	if dispatcher.IsMissionConflict(err) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
 }
 
 // --- VCS Providers ---
@@ -564,13 +573,14 @@ func (h *Handler) startMission(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AgentID     int64  `json:"agent_id"`
 		ExtraPrompt string `json:"extra_prompt"`
+		Force       bool   `json:"force"`
 	}
 	// Team Pipeline 模式允许空 body 启动（节点已内置 Agent / Role），自由模式若无 agent_id 则由 StartMission 报错。
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	mission, task, err := h.missionCtrl.StartMission(id, req.AgentID, req.ExtraPrompt)
+	mission, task, err := h.missionCtrl.StartMission(id, req.AgentID, req.ExtraPrompt, req.Force)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeMissionCtrlError(w, err)
 		return
 	}
 	status := store.MissionStatusRunning
@@ -594,6 +604,7 @@ func (h *Handler) approveMission(w http.ResponseWriter, r *http.Request) {
 		Status    string                    `json:"status"`
 		NodeKey   string                    `json:"current_node_key"`
 		WorkItems []dispatcher.WorkItemSpec `json:"work_items"`
+		Force     bool                      `json:"force"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
@@ -614,9 +625,9 @@ func (h *Handler) approveMission(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.missionCtrl != nil {
-		m, workItems, err := h.missionCtrl.ApproveMissionNode(id, req.WorkItems)
+		m, workItems, err := h.missionCtrl.ApproveMissionNode(id, req.WorkItems, req.Force)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeMissionCtrlError(w, err)
 			return
 		}
 		if workItems == nil {
@@ -644,6 +655,24 @@ func (h *Handler) approveMission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
+}
+
+func (h *Handler) resetMission(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid mission id")
+		return
+	}
+	if h.missionCtrl == nil {
+		writeError(w, http.StatusServiceUnavailable, "mission controller not wired")
+		return
+	}
+	mission, err := h.missionCtrl.ResetMission(id)
+	if err != nil {
+		writeMissionCtrlError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, mission)
 }
 
 func (h *Handler) saveMissionDocument(w http.ResponseWriter, r *http.Request) {

@@ -31,24 +31,65 @@ func NewOpenAICompatibleProvider(baseURL, apiKey string) *OpenAICompatibleProvid
 }
 
 type openaiRequest struct {
-	Model            string    `json:"model"`
-	Messages         []Message `json:"messages"`
-	Tools            []Tool    `json:"tools,omitempty"`
-	MaxTokens        int       `json:"max_tokens,omitempty"`
-	Temperature      float64   `json:"temperature,omitempty"`
-	TopP             float64   `json:"top_p,omitempty"`
-	FrequencyPenalty float64   `json:"frequency_penalty,omitempty"`
-	PresencePenalty  float64   `json:"presence_penalty,omitempty"`
-	Stream           bool      `json:"stream"`
+	Model            string          `json:"model"`
+	Messages         []Message       `json:"messages"`
+	Tools            []Tool          `json:"tools,omitempty"`
+	MaxTokens        int             `json:"max_tokens,omitempty"`
+	Temperature      float64         `json:"temperature,omitempty"`
+	TopP             float64         `json:"top_p,omitempty"`
+	FrequencyPenalty float64         `json:"frequency_penalty,omitempty"`
+	PresencePenalty  float64         `json:"presence_penalty,omitempty"`
+	ResponseFormat   *ResponseFormat `json:"response_format,omitempty"`
+	Stream           bool            `json:"stream"`
+}
+
+// openaiMessageContent 兼容 content 为字符串、null，或 [{type,text}] 分段数组。
+// 部分 OpenAI 兼容网关在非流式响应里用数组返回正文；按 string 反序列化会整段失败。
+type openaiMessageContent struct {
+	Text string
+}
+
+func (c *openaiMessageContent) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
+		c.Text = ""
+		return nil
+	}
+	if data[0] == '"' {
+		return json.Unmarshal(data, &c.Text)
+	}
+	if data[0] == '[' {
+		var parts []struct {
+			Text    string `json:"text"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(data, &parts); err != nil {
+			return err
+		}
+		var b strings.Builder
+		for _, p := range parts {
+			if p.Text != "" {
+				b.WriteString(p.Text)
+			} else if p.Content != "" {
+				b.WriteString(p.Content)
+			}
+		}
+		c.Text = b.String()
+		return nil
+	}
+	c.Text = string(data)
+	return nil
 }
 
 type openaiResponse struct {
 	Choices []struct {
 		Message struct {
-			Content          string     `json:"content"`
-			ReasoningContent string     `json:"reasoning_content,omitempty"`
-			ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+			Content          openaiMessageContent `json:"content"`
+			ReasoningContent string               `json:"reasoning_content,omitempty"`
+			Reasoning        string               `json:"reasoning,omitempty"`
+			ToolCalls        []ToolCall           `json:"tool_calls,omitempty"`
 		} `json:"message"`
+		Text         string `json:"text,omitempty"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
@@ -191,6 +232,11 @@ func (p *OpenAICompatibleProvider) ChatCompletion(ctx context.Context, req *Chat
 		PresencePenalty:  req.PresencePenalty,
 		Stream:           false,
 	}
+	// 调用方未显式要求时不发送 response_format。不兼容的网关（如 SenseNova）
+	// 收到 json_object 后可能返回空 body。
+	if req.ResponseFormat != nil && strings.TrimSpace(req.ResponseFormat.Type) != "" {
+		body.ResponseFormat = req.ResponseFormat
+	}
 
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -218,6 +264,9 @@ func (p *OpenAICompatibleProvider) ChatCompletion(ctx context.Context, req *Chat
 	if httpResp.StatusCode >= 400 {
 		return nil, fmt.Errorf("API error %d: %s", httpResp.StatusCode, string(respBody))
 	}
+	if len(bytes.TrimSpace(respBody)) == 0 {
+		return nil, fmt.Errorf("empty response body")
+	}
 
 	var resp openaiResponse
 	if err := json.Unmarshal(respBody, &resp); err != nil {
@@ -232,10 +281,18 @@ func (p *OpenAICompatibleProvider) ChatCompletion(ctx context.Context, req *Chat
 		return nil, fmt.Errorf("no choices in response")
 	}
 
-	// Handle reasoning models (e.g., deepseek-r1) that return content in reasoning_content
-	content := resp.Choices[0].Message.Content
+	// Handle reasoning models (e.g., deepseek-r1) that return content in reasoning_content.
+	// Some OpenAI-compatible gateways also put the assistant text in reasoning or choices[].text
+	// and leave message.content empty, which later fails JSON parsing as unexpected EOF.
+	content := resp.Choices[0].Message.Content.Text
 	if content == "" && resp.Choices[0].Message.ReasoningContent != "" {
 		content = resp.Choices[0].Message.ReasoningContent
+	}
+	if content == "" && resp.Choices[0].Message.Reasoning != "" {
+		content = resp.Choices[0].Message.Reasoning
+	}
+	if content == "" && resp.Choices[0].Text != "" {
+		content = resp.Choices[0].Text
 	}
 
 	return &ChatResponse{
