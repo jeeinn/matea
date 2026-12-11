@@ -1,800 +1,475 @@
-# Matea — 技术架构
+# Matea 架构
 
-## 概述
+本文给维护者审查，也给后来的开源贡献者和小型团队：看清 Matea **现在是什么**、**本分支已经写进代码但还没发布什么**、**已经拍板但还没做的是什么**。
 
-Matea 是一个 Go 服务，接收 Gitea Webhook 事件，通过 **Assign Agent** 模型触发 AI Agent，执行 LLM 驱动的任务（分析、审查、开发、修复），并将结果写回 Gitea（评论或创建 PR）。
+设计讨论的长文在 [design-20261210-cross-repo-mission-and-agent-team.md](design-20261210-cross-repo-mission-and-agent-team.md)。那份文档里的开放对比和「先做 Laravel Go Spike」**不是**当前架构。与本文冲突时，以本文的「已拍板」为准。Hub 写任务的操作细节仍以 [HUB-BACKENDS.md](HUB-BACKENDS.md) 为准；部署步骤见 [DEPLOYMENT.md](DEPLOYMENT.md)。
 
-核心设计原则：
-- **Assign 触发 Who，WorkflowContext 定义 When，WorkflowPolicy 定义能不能转，AgentSession 支撑 Continue**
-- **Assign 触发** — 在 Issue/PR 上 Assign Agent 即可触发工作流（v2 弃用 Label 触发与 routes 表）
-- **功能性 Agent + Role** — 每个 Agent 有 role（analyze/coder/review），决定执行行为
-  - **`role` 为闭集**：`analyze` | `coder` | `review`（创建任何 Agent 必须三选一）
-  - **Agent 实例数不限**：同一 role 可创建多个 Agent 实例，按仓库/技术栈特化（如 `matea-coder-go`、`matea-coder-fe`）
-  - **不引入 capabilities 概念**：role 是 Agent 职责的唯一真相，不使用 capabilities 作为别名或替代（代码库中不存在该概念，引入会增加认知负担）
-- **WorkflowContext 状态机** — Gateway 维护阶段真相，不从 Gitea 快照推断
-- **Session 续作** — @mention 可复用 Session 和 Workspace，支持 PR 上改代码
-- **三层门禁** — L1 结构性（内置）、L2 流程性（可配）、L3 建议性（评论）
+## 0. 一句话定位与读者指南
 
-## 请求流（v2 Assign 模型）
+**Matea 是面向小型团队与个人的 AI 协同工作台。** 人在工作台里组织项目、团队模板和任务；纯 Go 执行内核负责分析与改代码；结果由 Matea 自己写回可插拔的代码托管。当前唯一实现的托管驱动是 Gitea。单仓上的 Assign / @提及 / 斜杠命令继续可用，作为已经交付的执行内核，不要求老用户先迁到 Mission。
+
+商业上同时准备两种形态，领域模型是同一套：
+
+- **自部署（现在就能用的形态）**：一个静态二进制 + SQLite，不依赖 Redis、消息队列或独立 WebSocket 服务。
+- **云端托管（后续产品形态）**：同一套 Project / Mission 模型，多租户和对象存储以后再加。仓库里没有云控制面。
+
+读的时候先看标记，再看句子：
+
+| 标记 | 含义 |
+|---|---|
+| **已在代码里** | 现行执行内核。单仓 Assign、builtin / Hub、沙箱、`git_sync` 都属于这一层，并且仍然有效。 |
+| **本分支已落地但未发布** | 分支 `feat/mission-workbench` 里已经有类型、表和调用路径，尚未打进已发布版本。 |
+| **已拍板尚未实现** | 架构决策已定，代码还没做到，或只留了常量 / 无条件更新，不能当成已上线。 |
+
+当前 Vue 3 工作台是可用的管理面，随 `go:embed web/dist/*` 打进二进制。页面路由、卡片布局都不是架构契约。后期交互可以按 [Laravel Go](https://go.laravel.com) 官方推荐的 Inertia 一并重构。P1 不换这套 HTTP 底座（见第 7、8 节）。
+
+## 1. 产品边界
+
+### 做什么
+
+- 用 **Project** 划业务边界（可以挂 0 个、1 个或多个仓库，也可以是纯文档 / 调研项目）。
+- 用 **Team** 保存不常改的编排模板；用 **Mission** 保存一次任务的真相和状态。
+- 用 **MissionDocument** 承载 PRD、架构说明、契约和报告；代码交付拆成多条 **WorkItem**，每条复用现有单仓 Task。
+- 默认在进程内用 **builtin** Agent Loop 执行。需要时可选 `hub-opencode` 或 `hub-hermes`。
+- **Matea 是写回代码托管的唯一权威方**：评论、开 PR、回收密钥都由 Matea 完成。
+
+### 不做什么
+
+- **不做 IM SDK。** 可选的 `deliver.webhook_url` 只是任务结束后的出站通知，不是聊天产品，也不把某个 Hub 的 IM 通道当成 Matea 的消息层。
+- **不把写权限交给 Hub。** Hub 拿不到 admin token，也不能自己把「开 PR / 写评论」当成交付完成。`git_sync` 只允许 Hub 用**任务级** deploy key 推送唯一草稿分支 `matea/hub-{taskID}`；Matea fetch、做四要素校验、开 PR，并在终态回收密钥。静默退回 builtin 会把这套信任模型换成「Matea 用 Agent token 代 push」，属于权限放大，`git_sync` 路径不接受。
+- **不做超级合并 git workspace。** 跨仓判断是只读的：多个仓浅克隆到同一沙箱下的 `repos/<owner>__<repo>`，只为阅读和影响面判断。写代码仍是「一个 WorkItem = 一条单仓 Task = 一个草稿分支 / 一个 PR」。不构造跨仓合并后一次 commit 的大工作区。
+- **不假装已经有多租户、云控制面、GitHub / Gitee / GitLab 适配器、公开/私有智能体或内置经典智能体。** 这些见下文「已拍板尚未实现」。
+
+## 2. 目标架构总图
+
+工作台在上，领域模型在中，纯 Go 内核在下，代码托管在最外层。内核包（`internal/agent`、`internal/agents`、`internal/sandbox`、`internal/llm`、`internal/vcs`）不引用 Web 框架类型。它们位于 Go 的 `internal/` 树中，**外部 module 不能 import**。以后若换 HTTP 底座，外壳必须留在本 module 里调用这些包；若要拆成独立库，必须先把内核移出 `internal/`。这是换底座之前的约束，不是当前任务。
+
+```mermaid
+flowchart TB
+    WB[MateaWorkbench]
+
+    subgraph domain [Domain]
+        Project
+        Team
+        Mission
+        Doc[MissionDocument]
+        WI[WorkItem]
+    end
+
+    subgraph kernel [GoKernel]
+        Loop[AgentLoop]
+        SB[Sandbox]
+        LLMReg[LLMRegistry]
+        Hub[HubBackend]
+        GS[GitSync]
+    end
+
+    VCS[VCSProvider]
+
+    WB --> Project
+    WB --> Team
+    Project --> Mission
+    Team -->|"固化 team_snapshot"| Mission
+    Mission --> Doc
+    Mission --> WI
+    WI --> Loop
+    WI --> Hub
+    Loop --> SB
+    Loop --> LLMReg
+    Hub --> GS
+    GS -->|"Matea 校验后开 PR"| VCS
+    Loop -->|"Matea 写回"| VCS
+    Mission -->|"只读多仓"| VCS
+```
+
+图中的实线是目标分层。落地程度：
+
+- **已在代码里**：`AgentLoop`、`Sandbox`、`LLMRegistry`、`HubBackend`、`GitSync`，以及单仓写回 Gitea。
+- **本分支已落地但未发布**：`Project` / `Team` / `Mission` / `MissionDocument` / `WorkItem`，`VCSProvider` 接口和 Gitea 适配器，Mission 只读多仓浅克隆，写回分流（`vcs` 与 `mission_doc`）。
+- **已拍板尚未实现**：GitHub / Gitee / GitLab 适配器（`internal/vcs` 里只有驱动名常量）、智能体公开/私有与内置经典智能体、用能力族替换 role 闭集。
+
+单仓 Assign 不经过 Mission。它仍走第 4 节的现行流水线，直接进入同一个内核。
+
+## 3. 领域模型
+
+### 3.1 Project（业务边界）
+
+**本分支已落地但未发布。** Project 是产品或知识库的边界，不是某一个 Git 仓库。
+
+- `kind` 取 `software` 或 `general`。
+- 经 `project_repos` 关联 **0..N** 个仓库。每条关联带 `vcs_provider_id`、`owner/repo`、可选 `role_tag`（如 frontend / backend）和 `is_primary`。
+- 零仓库的 Project 可以只跑文档型 Mission；流水线遇到「分仓写 PR」节点且没有仓库时，会跳过该节点。
+- `spec_archive_config` 预留给以后的 Git 文档仓冷归档，当前不执行归档。
+
+### 3.2 Agent（智能体）
+
+这里必须把目标和代码分开。
+
+**已拍板尚未实现（目标模型）。** 用户只在「Agent 管理」里创建智能体。一个智能体就是执行身份，包含：
+
+- 系统提示词
+- **能力族**：有限的执行与权限边界（只读分析、写代码、审查、文档或调研等非写仓能力），用来保住沙箱和 `git_sync` 的分界。能力族不是岗位名称，Team 节点上也不再另选一套 role
+- 模型与工具（含 MCP、Skills、ToolPack）
+- **公开 / 私有**
+
+系统内置一批可直接选用的经典智能体（尚未写入代码）：系统架构师、项目经理主理人、产品需求设计师、全栈研发工程师、QA 测试、市场品牌调研员。
+
+Team 节点**只选择智能体**。节点 key 由系统生成，人不手写。业务分类不内置枚举：只有「默认」，其余由用户自定义，仅供统计。
+
+Gitea 账号和仓库协作者是可选的**旧单仓直连能力**（让 Assign / @提及还能点到这个智能体）。它们不是智能体定义的一部分。非代码智能体不需要任何托管账号。
+
+**已在代码里（现行模型，目标尚未替换）。** `store.Agent` 仍是：
+
+- `role` 闭集：`analyze` | `coder` | `review`。创建和单仓触发都按这个闭集决定 Runner。
+- `gitea_username` 可空。空用户名的工作台智能体不会被 Assign 匹配到（空用户名从不命中 `GetAgentByGiteaUsername`）。
+- 没有公开/私有字段，没有内置经典智能体种子，没有 `execution_mode` 列。
+- 同一 role 仍可建多个实例，用 `repos` 做仓库特化。
+
+### 3.3 Team（低频编排模板）
+
+**本分支已落地但未发布，节点形状仍是过渡实现。** Team 是可复用模板，不是某一次任务的运行态。Mission 启动时把节点、仓库绑定拍成不可变 `team_snapshot`，之后改模板不影响在途 Mission。
+
+代码里的节点类型：
+
+| `type` | 本分支行为 |
+|---|---|
+| `single_agent` | 派发一条任务，结果经 `mission_doc` 写回活文档。未填 `agent_id` 时按 `role_hint` 找智能体。 |
+| `human_gate` | Mission 进入 `waiting_approval`，等人批准后再进下一节点。 |
+| `parallel_work_items` | 为每个目标仓创建 WorkItem，各派发一条 `solve_issue`，`OutputSink=vcs`。 |
+| `swarm_group` | 仅有常量。流水线的默认分支把它当成 `single_agent`，专家团组队没有执行路径。 |
+
+内置预设 `DefaultStandardRDWorkflowSpec` 是三条手写节点：`architect_analyze` → `contract_approval` → `parallel_dev`。key 和 `role_hint` 都写在模板里。
+
+**已拍板尚未实现：** 节点只保存选中的智能体；key 系统生成；人不再填 role。`teams.category` 今天仍是代码枚举（`rd_pipeline`、`bugfix`、`research`、`content`、`custom`）。目标是取消这套业务枚举，只保留「默认」，其它分类由用户自定义并只用于统计。`pure_swarm` 同样不是当前执行模型。
+
+Project 与 Team 经 `project_teams` 多对多绑定，可标 `is_default`，并用 `repo_bindings` 把节点映射到具体仓库。这是本分支已有的表和读取路径。
+
+### 3.4 Mission、MissionDocument、WorkItem
+
+**本分支已落地但未发布。**
+
+- **Mission** 是任务真相，键不再是 `(repo, issue_id)`。字段含 `project_id`、`team_id`、`team_snapshot`、`status`、`current_node_key`、可选 `external_anchor`（例如指向某个外部 Issue）、预留的 `workflow_run_id`（给以后的持久工作流，当前不接 Laravel Go）。
+- **MissionDocument** 是活文档。同一 `doc_key` 写入新版本时递增 `version`，旧的活跃版本 `is_active=0`。正文在 SQLite；`artifact_path` 预留给附件。P0/P1 的产物以 Markdown 为主，存在 Matea 内，不强制 commit 到业务仓。
+- **WorkItem** 是某个节点在某个仓库上的交付。它指向一条现有 `store.Task`（`mission_id` / `node_run_id` / `work_item_id`）。写代码的安全边界仍是这条单仓 Task。
+
+`TeamID == 0` 的 Mission 仍可走本分支的自由模式：直接入队 `mission_analyze`，不固化流水线快照。这是兼容路径，不是目标上的第二种产品。
+
+### 3.5 Mission 状态机
+
+状态集合 **本分支已落地但未发布**：`draft`、`running`、`waiting_approval`、`blocked`、`completed`、`failed`、`canceled`。流水线会把分析节点写成 `running`，人工门禁写成 `waiting_approval`，分仓失败写成 `blocked`，走完写成 `completed`。
+
+下面的迁移是 **已拍板尚未实现的目标不变量**。存储函数 `UpdateMissionStatus` 今天仍是无条件 `UPDATE`。`StartMission` 不拒绝已经处于 `running` 或 `waiting_approval` 的 Mission。自由模式的 `MissionDocSink.WriteResult`（`NodeRunID == 0`）会把状态写成 `waiting_approval`，不先看当前是不是 `completed`。因此迟到的任务结果仍可能把已完成任务刷回待审批。实现还在补齐，不能把不变量当成已经强制。
+
+目标不变量：
+
+1. `running` 与 `waiting_approval` 不允许再次启动。
+2. `completed` 不允许被迟到的任务结果改回 `waiting_approval`。
+3. 要重跑，必须显式重置（回到可启动状态并重新固化快照）。批准、失败重试都不是「再按一次启动」。
+
+```mermaid
+stateDiagram-v2
+    [*] --> draft
+    draft --> running: 启动并固化快照
+    running --> waiting_approval: 到达人工门禁
+    waiting_approval --> running: 批准后继续下一节点
+    running --> blocked: 节点失败
+    blocked --> running: 显式重试该节点
+    running --> completed: 节点走完
+    running --> failed: 不可恢复失败
+    draft --> canceled: 废弃草稿
+    waiting_approval --> canceled: 取消
+    blocked --> canceled: 取消
+    completed --> draft: 显式重置后才可再启动
+```
+
+图中没有 `completed --> waiting_approval`。那条边是目标上禁止的。
+
+单仓 Issue 另有一套 **已在代码里** 的 `WorkflowContext` 阶段：`idle → analyzing → analyzed → developing → reviewing → done`。它只描述一个 `(repo, issue_id)`，不描述 Mission。两套状态机并存，直到单仓路径被明确弃用为止。当前没有这个弃用决定。
+
+## 4. 请求流
+
+### 4.1 现行单仓 Assign 流（已在代码里）
+
+产品中心改成工作台之后，这条路径仍然是单仓直连的执行内核。v2 已去掉 Label 触发和 `routes` 表。触发源是 Assign、PR Request Reviewer、评论里的 @提及，以及 `/dev`、`/reply`、`/force`、`/matea reset`。
 
 ```mermaid
 sequenceDiagram
-    participant G as Gitea Webhook
-    participant H as webhook.Handler
-    participant D as Dispatcher
-    participant R as EventResolver
-    participant G1 as L1 Gate
-    participant G2 as L2 Gate
+    participant Gitea
+    participant Ingress as ingress_gitea
+    participant Disp as Dispatcher
+    participant Resolver as EventResolver
     participant WF as WorkflowContext
-    participant Q as TaskQueue
-    participant E as Executor
-    participant Run as Runner
-    participant LLM as LLM Provider
+    participant Queue as TaskQueue
+    participant Exec as Executor
+    participant Runner
 
-    G->>H: POST /webhook/gitea
-    H->>H: 验签 + 去重 + 解析事件
-    H->>D: callback(event)
-    D->>D: Sender 过滤（防自触发）
-    D->>R: Resolve(event)
-    R-->>D: {Agent, TaskType, Role}
-    D->>G1: CheckL1(event, role)
-    G1-->>D: pass / hard reject
-    D->>G2: EvaluateGate(policy, from, to)
-    G2-->>D: pass / soft warn / hard reject
-    D->>WF: Transition(ctx, role)
-    D->>D: GetOrCreateSession
-    D->>D: In-flight 锁 + pending 检查
-    D->>Q: Enqueue(task + session_id)
-    E->>Q: Worker 消费
-    E->>Run: Run(ctx, task, agent)
-    Run->>LLM: ChatCompletion
-    LLM-->>Run: Response
-    E->>WF: OnTaskComplete(stage 更新)
-    E->>D: Session.CompleteTask(idle)
+    Gitea->>Ingress: POST /webhook/gitea
+    Ingress->>Ingress: 验签、去重、解析为 Intent
+    Ingress->>Disp: HandleEvent
+    Disp->>Disp: 忽略 Agent 自己发出的事件
+    Disp->>Resolver: Resolve
+    Resolver-->>Disp: Agent、task_type、role
+    Disp->>Disp: L1 结构门禁，L2 流程门禁
+    Disp->>WF: Transition
+    Disp->>Queue: 入队并绑定 Session
+    Queue->>Exec: worker
+    Exec->>Runner: 按 task_type 执行
+    Runner-->>Gitea: Matea 写回评论或 PR
 ```
 
-## 组件架构
+代码路径：`internal/ingress/gitea` → `internal/dispatcher`（`HandleEvent`、队列、Executor）→ `internal/workflow`（Resolver、L1/L2/L3、Session、生命周期）→ `internal/agents` Runner → 写回。
 
-```mermaid
-graph TB
-    subgraph 外部系统
-        GITEA[Gitea Server]
-    end
+Resolver 与 task type（role 闭集仍是这里的真相）：
 
-    subgraph Gateway["Matea (Go)"]
-        WH[webhook.Handler<br/>验签 / 去重 / 解析]
-        RES[workflow.Resolver<br/>Assign / PR / @mention / lifecycle]
-        SESS[workflow.SessionService<br/>GetOrCreate / CompleteTask]
-        WF[workflow.WorkflowManager<br/>阶段状态机]
-        GATE[workflow.L1Gate + WorkflowPolicy<br/>L1 内置 + L2 可配 + L3 评论]
-        LIFECYCLE[workflow.SessionLifecycle<br/>closed/merged + TTL + 磁盘 LRU]
-        DISP[Dispatcher<br/>v2 流水线 + Executor]
-        RUNNERS[agents.Runners<br/>Analyze / Review / Interaction / Dev / Bugfix]
-        AL[agent.AgentLoop<br/>多轮工具调用]
-        LLM[llm.Registry<br/>OpenAI Compatible / Anthropic]
-        SB[sandbox.Sandbox<br/>目录隔离 / Session 级 Workspace]
-        STORE[store.DB<br/>SQLite WAL]
-        API[api.Handler<br/>管理 REST API]
-        WEB[Vue 3 前端<br/>go:embed 打包]
-    end
-
-    GITEA -->|Webhook| WH
-    WH --> DISP
-    DISP --> RES
-    RES --> GATE
-    GATE --> WF
-    WF --> SESS
-    SESS --> DISP
-    DISP --> RUNNERS
-    RUNNERS --> AL
-    AL --> LLM
-    RUNNERS --> SB
-    RUNNERS --> LLM
-    DISP --> STORE
-    LIFECYCLE --> STORE
-    RUNNERS -->|写回评论/PR| GITEA
-    API --> STORE
-    WEB -->|HTTP| API
-```
-
-## 组件详解
-
-### 1. `internal/ingress/gitea` — Webhook 入口（Gitea 入站层）
-
-**文件**: `handler.go`, `parser.go`, `signature.go`, `dedup.go`, `intent.go`
-
-```mermaid
-flowchart LR
-    A[HTTP POST] --> B[ReadBody]
-    B --> C[VerifySignature]
-    C --> D[ParseEvent]
-    D --> E[Dedup]
-    E --> F[callback]
-```
-
-- `Handler.ServeHTTP` 处理 `POST /webhook/gitea`
-- 支持 `X-Gitea-Event` / `X-Gitea-Delivery` / `X-Hub-Signature-256` 头部
-- `Deduplicator` 通过 SQLite `processed_deliveries` 表去重（delivery_id 唯一）
-- `ParseEvent` 将 JSON payload 解析为 `WebhookEvent` 统一结构体，合并 Issue、PR、Comment 等类型
-- `intent.go` 将解析后的事件包装为统一 `Intent`（入站层唯一输出类型），供 Dispatcher 消费
-- 异步调用 callback（Dispatcher.HandleEvent），立即返回 `200 {"status":"accepted"}`
-
-### 2. `internal/dispatcher` — 调度核心
-
-**文件**: `dispatcher.go`, `queue.go`, `executor.go`, `template.go`
-
-> v2 已移除 `router.go` 与 `routes` 表依赖；事件路由由 `internal/workflow.Resolver` 完成。
-
-#### Dispatcher.HandleEvent — v2 事件处理流水线
-
-```
-WebhookEvent
-  → Sender 过滤（sender == 任意 Agent → 忽略，防自触发）
-  → /matea reset 检测（评论命令 → archive + context=idle）
-  → EventResolver.Resolve(event)
-      ├─ lifecycle（issues.closed / pull_request.closed）→ SessionLifecycle，不入队
-      └─ task 事件 → 继续
-  → L1 结构性门禁（review 需 PR 等）
-  → WorkflowContext.Transition(stage)
-  → L2 流程性门禁（EvaluateGate；/force 可跳过 soft）
-  → In-flight 锁 + pending Task 检查
-  → SessionService.GetOrCreate
-  → Enqueue(task + session_id + role)
-  → 进度评论（🔄 已开始）
-```
-
-启动时 `main.go` 通过 `SetWorkflowComponents` 注入 Registry、Resolver、WorkflowManager、L1Gate、SessionService、WorkflowPolicy、SessionLifecycle；`SessionLifecycle.StartCleanupLoop` 每 10 分钟扫描 idle TTL 与 archived workspace。
-
-#### `internal/workflow` — 工作流引擎
-
-| 模块 | 文件 | 职责 |
+| 事件 | role | task_type |
 |---|---|---|
-| EventResolver | `resolver.go` | Assign / PR review / @mention / lifecycle / reset 解析 |
-| WorkflowManager | `context.go` | stage 转换 + Task 完成回调 |
-| L1Gate | `gate_l1.go` | 结构性 hard 门禁 + Agent 评论模板 |
-| WorkflowPolicy | `policy.go` | L2 预设 free/standard/strict + EvaluateGate + L3 模板 |
-| SessionService | `session.go` | GetOrCreate、CompleteTask、Archive |
-| SessionLifecycle | `lifecycle.go` | closed/merged 归档、TTL、EnforceDiskLimit |
+| `issues.assigned` | analyze | `analyze_issue` |
+| `issues.assigned`（无 bug 标签） | coder | `solve_issue` |
+| `issues.assigned`（有 bug 标签） | coder | `fix_bug` |
+| 评论 @提及 | analyze | `reply_comment` |
+| 评论 @提及且已有 Session/PR | coder | `solve_comment` |
+| `pull_request.review_requested` | review | `review_pr` |
+| `issues.closed` / `pull_request.closed` | — | 不入队，走 Session 归档 |
+| `issues.labeled`、`issues.unassigned` | — | 忽略 |
 
-#### EventResolver — Assign 模型解析（`internal/workflow/resolver.go`）
+阶段机由 Gateway 自己维护，不从 Gitea 标签反推。L1 是结构性硬拒绝（例如没有 PR 不能 review），`/force` 绕不过。L2 是可配置的流程门禁（预设 `free` / `standard` / `strict`），soft 档可用 `/force` 继续。L3 只在评论里建议下一步。评论 `/matea reset` 或管理 API 将 context 置回 `idle` 并归档 Session。
 
-| 事件 | 解析逻辑 | Task Type |
-|---|---|---|
-| `issues.assigned` | `assignee.login` → Registry → role | analyze: `analyze_issue`, coder: `solve_issue`/`fix_bug`(bug标签), review: 忽略 |
-| `pull_request.review_requested` | reviewers 中找 review Agent | `review_pr` |
-| `issue_comment` + @mention | 解析 @username → Registry → role；`/dev` `/reply` `/force` | analyze: `reply_comment`, coder: `solve_comment` |
-| `issues.closed` | — | lifecycle：context=done，archive sessions |
-| `pull_request.closed` | merged → archive + 延迟删 workspace | lifecycle |
-| `issues.labeled` | **忽略**（v2 弃用 Label 触发） | — |
-| `issues.unassigned` | **忽略**（不回退 stage） | — |
+coder 的 Session 工作区留在 `{workspace}/sessions/...`，下次 fetch + checkout，而不是每次全量克隆。
 
-#### WorkflowContext — 阶段状态机（`internal/workflow/context.go`）
+### 4.2 Mission 流（本分支已落地但未发布）
 
-```
-idle → analyzing → analyzed → developing → reviewing → done
-```
-
-- Assign analyze: idle/analyzed/done → analyzing
-- Assign coder: idle/analyzed → developing
-- PR review_requested → reviewing
-- Task 完成回调：analyze→analyzed, solve/fix→developing（写 PR ID）
-- Issue closed / PR merged → done + archive sessions（`SessionLifecycle`）
-- 评论 `/matea reset` 或 `POST /api/sessions/reset` → context=idle，archive sessions
-
-#### WorkflowPolicy — 三层门禁（`internal/workflow/policy.go`）
-
-| 层级 | 说明 | 配置 |
-|---|---|---|
-| L1 结构性 | 无 PR 不能 review、closed PR 拒绝等 | 内置 hard，不可 force 绕过 |
-| L2 流程性 | coder_requires_analyzed、reanalyze_while_developing 等 | off/soft/hard；预设 `free` / `standard` / `strict`（`config.workflow.preset`） |
-| L3 建议性 | 完成后建议 Assign 下一步 | Agent 评论模板（on_analyze_done 等） |
-
-评论 body 含 `/force` 可在 **soft** 门禁下跳过警告入队；L1 与 hard 不可绕过。
-
-#### TaskQueue — 持久化队列
-
-- 内存 buffer + SQLite 持久化，崩溃恢复
-- Scanner: 每 60s 扫描 pending + 重置超时 running（10min）
-
-#### Executor — 并发执行器
-
-- semaphore 控制并发，失败重试
-- OnComplete 回调：更新 WorkflowContext stage + `SessionService.CompleteTask`
-
-### 3. `internal/agents` — Runner 策略层
-
-**文件**: `runners.go`, `manager.go`, `registry.go`, `interaction.go`, `prompt.go`
-
-#### Runner 接口
-
-```go
-type Runner interface {
-    Run(ctx context.Context, task *store.Task, agent *store.Agent) (*Result, error)
-}
-
-type Result struct {
-    Content    string
-    Action     string                 // "comment" | "pr"
-    ActionData map[string]interface{}
-}
-```
-
-#### RunnerFactory
-
-```go
-type RunnerFactory struct {
-    llmRegistry      *llm.Registry
-    giteaFactory     GiteaClientFactory
-    sandboxCfg       sandbox.Config
-    db               *store.DB
-    defaultMaxTokens int     // 默认 4096
-    defaultTemp      float64 // 默认 0.3
-}
-```
-
-工厂方法根据 **task type** 返回 Runner（task type 由 EventResolver 根据 **Agent.role + 事件** 决定，不再经 routes 或 Label 匹配）：
-- `analyze_issue` / `trigger` → **AnalyzeRunner**: 优先浅 clone + 短只读 AgentLoop（`analyze-readonly` ToolPack，max 5 轮）；clone 失败则降级单次 LLM，返回评论
-- `review_pr` → **ReviewRunner**: 获取 PR diff + 文件列表 → LLM 审查 → 评论
-- `reply_comment` → **InteractionRunner**: 获取最近 10 条评论历史 → LLM 回复 → 评论
-- `solve_issue` → **DevRunner**: 调用 `runWriteTask(task, agent, factory, "dev")`
-- `fix_bug` → **BugfixRunner**: 调用 `runWriteTask(task, agent, factory, "bugfix")`
-
-默认值传播链路：`ConfigManager → Dispatcher → Executor → RunnerFactory → resolveMaxTokens / resolveTemperature`。Agent 的 `MaxTokens`/`Temperature` 设为 0 时，自动使用工厂默认值。
-
-#### runWriteTask（DevRunner / BugfixRunner 共享实现）
+人在工作台创建 Mission（标题、Project、Team、初始文档），再启动。启动时固化 `team_snapshot`，然后按节点推进。
 
 ```mermaid
 flowchart TD
-    A[获取 repo 信息] --> B{Session Workspace?}
-    B -->|有| C[fetch + checkout branch]
-    B -->|无| D[克隆仓库]
-    C --> E[创建分支]
-    D --> E
-    E --> F[加载代码上下文]
-    F --> G[构建 Agent Loop]
-    G --> H{多轮工具调用}
-    H -->|Tool Call| I[执行工具]
-    I --> H
-    H -->|无 Tool Call| J{有 Git 变更?}
-    J -->|是| K[commit + push + 创建 PR]
-    J -->|否| L[只评论]
-    K --> M[更新 Session branch]
-    L --> M
+    Create[CreateMission] --> Draft[status_draft]
+    Draft --> Start[StartMission]
+    Start --> Snap[FreezeSnapshot]
+    Snap --> Node{node_type}
+    Node -->|single_agent| Read[ReadOnlyAnalyze]
+    Node -->|human_gate| Wait[waiting_approval]
+    Node -->|parallel_work_items| Split[OneTaskPerRepo]
+    Read --> Doc[MissionDocument]
+    Doc --> Wait
+    Wait -->|批准| Next[NextNode]
+    Next --> Node
+    Split --> Task[store_Task]
+    Task --> Kernel[Builtin_or_Hub]
+    Kernel --> PR[MateaOpensPR]
 ```
 
-**Session 级 Workspace**：coder Task 结束后不 Cleanup，workspace 保留在 `sessions/{session_id}/repo/`。下次 Task 时 fetch + checkout 而非全量 clone，实现续作。
+和目标模型的差距（**已拍板尚未实现**）：节点仍可能靠 `role_hint` 选人；key 仍是模板里的字符串；启动与写回尚未执行第 3.5 节的不变量。
 
-#### Agent Manager
+跨仓只读发生在 `mission_analyze`（`MissionAnalyzeRunner`）：按 Project 的仓库列表浅克隆到 `repos/<owner>__<repo>`，挂上只读工具包，并注入项目记忆的只读检索。零仓库则只根据 Mission 文档和项目记忆写方案。分析结果进 `mission_documents`，不推分支。
 
-Agent 创建流程：
-1. 用 Admin Token 在 Gitea 上创建用户（随机密码）
-2. 用该用户的用户名+密码创建 API Token（Gitea 1.26+ 要求）
-3. 将 Agent 信息（含 token）存入 SQLite
-4. 删除 Agent 时可选择同时删除 Gitea 用户
+分仓开发发生在 WorkItem：每条是独立的 `solve_issue`，上下文里带上 PRD 和 `shared_brief` 的摘录，`OutputSink` 为 `vcs`，走第 5 节的写任务内核。PR 描述应回链 Mission。默认不为每个子仓再镜像一张 Issue。
 
-#### PromptManager
+写回分流 **本分支已落地但未发布**：`OutputSink` 为 `vcs`（或空）时走原来的 Gitea 评论/PR；为 `mission_doc` 时写入活文档并推进 Mission，不调用 Gitea 评论 API。
 
-SystemPrompt 加载优先级：
-1. **DB prompt_history 表**中 `is_active=1` 的版本（UI 维护的版本历史）
-2. Agent 自身 `system_prompt` 字段
-3. 配置文件 `agents.templates[taskType].system_prompt`
-4. 内置模板（Go 代码中注册的默认 prompt）
+## 5. 执行内核
 
-### 4. `internal/agent` — Agent Loop（多轮工具调用）
+本节描述 **已在代码里** 的内核。Mission 只是新的调用方。内核保持纯 Go，不依赖 Web 框架。默认后端是 **builtin**。`hub-*` 是可选路径：下载二进制、配好 LLM、建好智能体就可以用；Hub 要额外进程，并遵守下面的信任模型。
 
-**文件**: `loop.go`, `tools.go`, `context.go`
+### 5.1 Runner 与 Agent Loop
 
-```mermaid
-flowchart TD
-    A[messages] --> B{迭代次数 < max?}
-    B -->|是| C[provider.ChatCompletion]
-    C --> D{有 ToolCalls?}
-    D -->|是| E[执行工具]
-    E --> F[追加工具结果到 messages]
-    F --> B
-    D -->|否| G[返回 Content]
-    B -->|否| H[返回错误: max iterations]
-```
+`RunnerFactory` 按 **task type** 选择 Runner（task type 由单仓 Resolver 或 Mission 节点决定）：
 
-#### 默认工具箱（DefaultTools）
-
-| 工具 | 作用 |
-|---|---|
-| `read_file` | 读取工作区文件 |
-| `write_file` | 写入/创建文件 |
-| `list_files` | 列出目录结构（`find -maxdepth 3`） |
-| `search_code` | grep / PowerShell 搜索代码 |
-| `rg` | ripgrep 快速搜索（未安装时回退 `search_code`） |
-| `run_command` | 执行 shell 命令（构建/测试） |
-| `apply_diff` | 应用 unified diff patch |
-| `tree` | 显示目录树（可配置深度） |
-| `git_log` | Git 提交历史 |
-| `git_blame` | 文件行溯源 |
-
-所有工具操作限制在 sandbox 工作区内，通过路径遍历防护。
-
-### 5. `internal/sandbox` — 工作区沙箱
-
-**文件**: `sandbox.go`, `git.go`, `audit.go`
-
-非 Docker 的轻量沙箱：
-
-- **命令白名单**: git, go, python, node, cat, ls, grep, rg 等安全命令
-- **路径隔离**: 所有文件操作验证在 `WorkDir` 内，防止 `../../etc/passwd`
-- **超时控制**: 单命令 `CommandTimeout`（默认 5m），总任务 `TaskTimeout`（默认 30m）
-- **输出限制**: stdout/stderr 各 `MaxOutput`（默认 1MB）
-- **文件大小限制**: `MaxFileSize`（默认 1MB）
-
-工作区模式：
-- **Session 级**（v2 coder 主路径）：`NewWithPath` + `Persistent=true`，`{baseDir}/sessions/...`；`mode=temp` 不会改写路径，任务结束 Cleanup 为 no-op；由 `SessionLifecycle` 回收
-- `fixed`: 固定目录 `baseDir/task_{id}`（无 Session 时的 fallback）
-- `temp`: 仅无预置 `WorkDir` 时用 `os.MkdirTemp`；任务完成后 Cleanup
-
-#### Git 操作封装
-
-`Git` 结构体封装了沙箱内的 Git 操作：`Clone`、`CreateBranch`、`Add`、`Commit`、`Push`。
-分支名强制以 `matea/` 开头（`ValidateBranchName`），防止注入。
-
-#### Audit Logger
-
-所有命令执行记录到 SQLite `operation_logs` 表，包含：命令、参数、退出码、stdout/stderr 截断、耗时。
-
-### 6. `internal/llm` — LLM Provider 抽象
-
-**文件**: `provider.go`, `registry.go`, `openai.go`, `anthropic.go`
-
-```go
-type Provider interface {
-    ChatCompletion(ctx context.Context, req *ChatRequest) (*ChatResponse, error)
-}
-```
-
-#### OpenAICompatibleProvider
-
-兼容 OpenAI API 格式的 provider。支持 DeepSeek、Qwen、Zhipu、Moonshot、Ollama 等。
-- 请求 `POST {baseURL}/chat/completions`
-- 支持 Tool Calls（function calling 格式）
-- 支持 DeepSeek-R1 等推理模型的 `reasoning_content` 字段回退
-
-#### AnthropicProvider
-
-Claude API 的适配器。将 Messages 中的 system role 提取为顶层的 `system` 参数（Anthropic API 格式）。**暂不支持 Tool Calls**。
-
-#### Registry
-
-从配置文件 `llm.providers` 初始化 provider 映射。根据 provider 名称自动选择适配器（Claude/Anthropic 走 AnthropicProvider，其余走 OpenAICompatibleProvider）。支持运行时热重载（config 变更时 `Reload`）。
-
-### 7. `internal/store` — 数据持久层
-
-**文件**: `sqlite.go`, `agent.go`, `task.go`, `workflow.go`, `session.go`, `prompt.go`, `user.go`, `system_config.go`, `log.go`
-
-> v2 已删除 `route.go`；迁移时 `DROP TABLE routes`。
-
-#### 数据库选择
-
-SQLite + WAL 模式。单连接写（`SetMaxOpenConns(1)`），忙等待超时 10s。
-
-#### 表结构
-
-| 表 | 用途 | 关键字段 |
+| task type | Runner | 行为摘要 |
 |---|---|---|
-| `agents` | AI Agent 配置 | name, gitea_username, **role**, provider, model, repos(JSON), loop_config(JSON), status |
-| `workflow_contexts` | Issue 工作流阶段（Gateway 真相） | repo, issue_id, pr_id, stage, active_agent_id, active_role, session_id |
-| `agent_sessions` | 跨 Task 会话与 Workspace 元数据 | id(UUID), repo, issue_id, agent_id, role, status, branch, workspace_path, last_task_id |
-| `tasks` | 执行任务 | event, repo, issue_id, agent_id, task_type, **session_id**, **role**, status, delivery_id, base_branch |
-| `prompt_history` | Prompt 版本管理 | agent_id(FK), system_prompt, user_template, version, is_active |
-| `processed_deliveries` | Webhook 去重 | delivery_id(PK) |
-| `operation_logs` | 操作审计 | agent_id, task_id, action, detail |
-| `users` | 管理后台用户 | username(UNIQUE), password_hash, role, is_active |
-| `system_config` | 运行时配置覆盖 + Prompt 模板存储 | key(PK), value |
+| `analyze_issue` | AnalyzeRunner | 优先浅克隆 + 短只读 Loop；克隆失败则降级为单次 LLM，结果是评论 |
+| `review_pr` | ReviewRunner | 取 PR diff，LLM 审查，结果是评论 |
+| `reply_comment` | InteractionRunner | 带最近评论历史，结果是评论 |
+| `solve_issue` / `fix_bug` | 写任务 | 沙箱或 Hub + git，有变更则 commit / push / 开 PR |
+| `mission_analyze` | MissionAnalyzeRunner | **本分支**：只读多仓 + 活文档写回 |
 
-#### Agent 模型
+builtin 的多轮循环在 `internal/agent`：把消息和工具定义交给 LLM；有 tool call 就在沙箱里执行并追加结果；没有 tool call 就结束。迭代有上限（量级约 20 轮，具体以 Loop 配置为准）。
 
-```go
-type Agent struct {
-    ID            int64
-    Name          string
-    GiteaUsername string    // 对应 Gitea 协作者；Assign 时匹配 assignee
-    GiteaToken    string    // 写回评论/创建 PR 的凭证
-    Role          string    // analyze | coder | review — 闭集，决定触发后的 Runner/task_type
-                            // 同一 role 允许多个 Agent 实例（按仓库/技术栈特化）
-    Provider      string    // LLM provider 名称
-    Model         string    // 模型名称
-    Repos         []string  // 可选：限定 Agent 生效的仓库列表（支持多实例按仓库特化）
-    MaxTokens     int       // 0 = 使用 RunnerFactory 默认值
-    Temperature   float64   // 0 = 使用 RunnerFactory 默认值
-    SystemPrompt  string    // Agent 人格
-    UserTemplate  string    // 上下文模板
-    LoopConfig    *AgentLoopConfig  // Agent 级别的 Loop 配置（覆盖全局）
-    Status        string    // "active" | "inactive"
-}
-```
+默认工具都限制在工作区路径内：`read_file`、`write_file`、`list_files`、`search_code`、`rg`、`run_command`、`apply_diff`、`tree`、`git_log`、`git_blame`，另加 MCP 与 Skills。分析任务使用更窄的只读 ToolPack。项目记忆工具只有检索和阅读，没有写入（见第 6 节）。
 
-### 8. `internal/config` — 配置系统
+工具调用走 OpenAI 兼容的 function calling（DeepSeek、Qwen、Ollama 等经 `OpenAICompatibleProvider`）。Anthropic 适配器做对话补全，请求体没有工具字段，不走这套工具循环。
 
-**文件**: `config.go`, `schema.go`, `manager.go`
+Prompt 优先级仍是：DB 中激活的 `prompt_history` → Agent 自己的 `system_prompt` → 配置模板 → 内置模板。
 
-双层配置：**文件配置（YAML）** + **运行时覆盖（DB system_config 表）**
+### 5.2 沙箱
 
-```mermaid
-flowchart LR
-    YAML[config.yaml] -->|启动加载| CM[ConfigManager]
-    DB[(system_config)] -->|ApplyDBOverrides| CM
-    CM -->|Get| RUNTIME[运行时配置]
-    API[PUT /api/config] -->|Update| CM
-    CM -->|热更新| LLM[LLM Registry.Reload]
-```
+沙箱不是 Docker。它是目录隔离加命令白名单（git、go、python、node，以及 cat、ls、grep、rg 等），加路径检查、单命令超时（默认 5 分钟）、任务超时、输出上限（默认 1MB）和 SQLite 审计（`operation_logs`）。
 
-1. 启动时加载 `config.yaml`，支持 `${ENV_VAR}` 和 `${ENV_VAR:-default}` 环境变量展开
-2. 自动填充默认值（host=0.0.0.0, port=8080, 等）
-3. `ConfigManager.ApplyDBOverrides()` 从 `system_config` 表加载 key-value 覆盖文件配置
-4. 通过 API 更新配置后，LLM Registry 自动热重载
+- 单仓 coder：Session 级持久工作区，任务结束不删目录，由 Session 生命周期按 TTL 和磁盘上限回收。
+- 无 Session 时退回 `baseDir/task_{id}`。
+- Mission 只读分析：独立工作区里的多仓浅克隆，用于阅读；不在这里做跨仓合并提交。
+- 分支名强制 `matea/` 前缀。Hub 草稿分支是 `matea/hub-{taskID}`。
 
-配置优先级：**DB 覆盖 > config.yaml > 硬编码默认值**
+这个边界够用的前提是命令来自白名单、路径出不了工作区。它没有内核级隔离，不适合运行不可信的任意代码。
 
-v2 相关配置段（见 `config.example.yaml`）：
+### 5.3 HubBackend：builtin 与可选 Hub
 
-| 段 | 用途 |
-|---|---|
-| `workflow.preset` | 工作流门禁预设：`free` / `standard` / `strict` |
-| `workflow.gates` | L2 各项门禁 off/soft/hard 覆盖 |
-| `session.idle_ttl` | Session 无活动 archive 超时（默认 168h） |
-| `session.workspace_retention` | archived 后延迟删 workspace（默认 24h） |
-| `session.max_disk_per_repo` | 磁盘 LRU 上限 |
+`HubBackend`（`internal/agents`）把执行收成同一异步契约：`Submit` 尽快返回可持久化的 `Handle`，调用方 `Poll` 直到终态，`Cancel` 尽力停止。builtin 也实现该接口；同步实现可以在 `Submit` 里跑完，但调用方不能假设一定同步。
 
-### 9. `internal/gitea` — Gitea API 客户端
+`Handle` 落在 `hub_handles`。进程重启后重接仍存活的远程 run。已有非终态 Handle 时，写任务只 `Poll` 原 session，不再建第二个。没有 Handle 的孤儿 running 任务会被标失败，避免空 PR。
 
-**文件**: `client.go`, `issue.go`, `pr.go`, `repo.go`, `admin.go`, `types.go`
-
-- 基于 `net/http` 的轻量客户端，无外部依赖
-- API 路径前缀 `/api/v1`
-- 认证方式：`Authorization: token {token}`
-- 支持：创建/删除用户、Issue CRUD/评论/Label、PR 创建/Diff/文件列表、仓库信息等
-
-### 10. `internal/api` — 管理 REST API
-
-**文件**: `router.go`, `auth.go`, `auth_handler.go`, `config.go`, `prompt_templates.go`
-
-两个认证层：
-- **Bearer Token** (`h.auth.Wrap`): 简单 API token，用于 Agent、Task、Session reset、Prompt 管理接口（`api.auth_token` 配置）
-- **JWT** (`h.jwtWrap`): 用户登录认证，用于 User 管理、系统配置、Prompt 模板管理接口
-
-API 端点概览：
-
-| 方法 | 路径 | 认证 | 用途 |
-|---|---|---|---|
-| POST | `/api/auth/login` | 无 | 登录获取 JWT |
-| POST | `/api/auth/logout` | 无 | 登出 |
-| GET | `/api/auth/me` | JWT | 当前用户信息 |
-| PUT | `/api/auth/password` | JWT | 修改密码 |
-| GET | `/api/users` | JWT | 用户列表 |
-| POST | `/api/users` | JWT | 创建用户 |
-| PUT | `/api/users/{id}` | JWT | 更新用户 |
-| DELETE | `/api/users/{id}` | JWT | 删除用户 |
-| GET | `/api/repos` | JWT | 可关联仓库列表 |
-| GET | `/api/agents` | Token | Agent 列表 |
-| POST | `/api/agents` | Token | 创建 Agent（含 role、repos） |
-| GET | `/api/agents/{id}` | Token | Agent 详情 |
-| PUT | `/api/agents/{id}` | Token | 更新 Agent |
-| DELETE | `/api/agents/{id}` | Token | 删除 Agent |
-| GET | `/api/agents/{id}/tasks` | Token | Agent 的任务列表 |
-| GET | `/api/agents/{id}/prompts` | Token | Agent 的 Prompt 版本 |
-| POST | `/api/agents/{id}/prompts` | Token | 创建 Prompt 版本 |
-| GET | `/api/agents/{id}/prompts/active` | Token | 当前活跃 Prompt |
-| POST | `/api/prompts/{id}/activate` | Token | 回滚 Prompt 版本 |
-| DELETE | `/api/prompts/{id}` | Token | 删除 Prompt 版本 |
-| GET | `/api/tasks` | Token | 任务列表（分页+筛选） |
-| GET | `/api/tasks/{id}` | Token | 任务详情 |
-| GET | `/api/tasks/{id}/conversation` | Token | 任务对话记录 |
-| POST | `/api/tasks/{id}/reset` | Token | 重置单个任务 |
-| POST | `/api/sessions/reset` | Token | 重置 Issue 工作流（archive sessions + context=idle） |
-| GET | `/api/workflow-context` | Token | 工作流上下文列表 |
-| GET/PUT/DELETE | `/api/workflow-policies[/{repo...}]` | Token | 按仓库的工作流策略覆盖（`{repo...}` 匹配 owner/name） |
-| GET | `/api/logs` | Token | 操作日志 |
-| GET | `/api/stats` | Token | 统计数据 |
-| GET | `/api/templates` | Token | 内置模板列表 |
-| GET | `/api/config` | JWT | 系统配置 |
-| PUT | `/api/config` | JWT | 更新配置覆盖 |
-| DELETE | `/api/config/{key}` | JWT | 恢复配置默认值 |
-| GET | `/api/config/providers/{name}/models` | JWT | Provider 模型列表 |
-| GET | `/api/config/provider-presets` | JWT | LLM Provider 预设列表 |
-| POST | `/api/config/discover-models` | JWT | 模型发现 |
-| GET | `/api/config/export` | JWT | 导出配置（备份） |
-| POST | `/api/config/import` | JWT | 导入配置（恢复） |
-| POST | `/api/config/gitea-webhook` | JWT | 一键在 Gitea 仓库注册 Webhook |
-| POST | `/api/config/test/gitea`、`/api/config/test/llm` | JWT | 配置连通性测试 |
-| GET | `/api/health/summary` | JWT | 外部依赖逐组件健康汇总（健康面板数据源） |
-| GET | `/api/setup/status` | 无（公开） | 首启向导状态（仅暴露缺失键名，用于 Web 选择向导/登录页） |
-| * | `/api/setup/*`（verify/detect/test/complete/provider-presets/discover-models/env-detection/apply-env） | Setup Token | 首启向导：token 校验、本机服务探测、连接测试、完成；完成后自动禁用 |
-| GET | `/api/prompt-templates` | Token | Prompt 模板列表（内置+自定义） |
-| PUT | `/api/prompt-templates` | JWT | 创建/更新自定义 Prompt 模板 |
-| DELETE | `/api/prompt-templates/{name}` | JWT | 删除自定义 Prompt 模板 |
-
-> **v2 Breaking**：`/api/routes` 及 `/api/agents/{id}/routes` 已移除。触发方式改为 Gitea 上 **Assign Agent**。
-
-### 11. Web 前端
-
-**技术栈**: Vue 3 + Element Plus + Vue Router + Pinia
-
-页面：
-- **Dashboard** — 状态概览、统计数据、新用户引导（创建 Agent → Assign 触发），集成 **HealthStatus** 健康面板（消费 `/api/health/summary`，展示各外部依赖就绪状态）
-- **Agents** — Agent 列表（role 徽章）、创建/编辑（role 选择、Prompt 模板、关联 repos）
-- **AgentDetail** — Agent 详情（基本信息含 role、触发规则 Tab 已弃用提示、Prompt 版本历史）
-- **Tasks** — 任务列表（服务端分页+筛选：状态/类型/Agent）
-- **SystemConfig** — 系统配置（Gitea 连接、LLM 配置、任务调度、Agent 默认参数、工作流策略、调试、Deliver 通知、**入站 Webhook**、**Hub 后端**、Prompt 模板、**备份与恢复**（导出/导入）等标签页；顶部同样集成 HealthStatus）
-- **SetupWizard**（`/setup`）— 首启配置向导（环境探测 → Gitea/LLM 配置 → 完成，对应 `/api/setup/*`）
-- **Users** — 管理后台用户 CRUD（客户端分页）
-- **Login** — JWT 登录
-
-> v2 已移除独立「触发规则」页面（原 `TriggerRules.vue` 不再挂载路由）。
-
-前端通过嵌入 Go 二进制 (`//go:embed web/dist/*`) 由同一个进程提供静态文件服务。
-
-## 关键设计决策
-
-### 为什么不用 Docker 沙箱？
-
-项目初期评估 Docker 沙箱的开销和复杂度后，选择**目录隔离 + 命令白名单**的轻量方案：
-- 更快的启动速度（毫秒级 vs 秒级）
-- 无容器运行时依赖
-- 足够的安全边界（白名单 + 路径验证 + 超时控制）
-- 缺点：缺乏内核级隔离，不适合运行不可信代码
-
-### 为什么 Assign 而不是 Label 触发？（v2）
-
-v1 使用 `routes` 表 + Label 条件匹配，存在路由与 Runner 行为脱节、多 Label/多 Assignee 时阶段不明、无法 Session 续作等问题。v2 改为：
-
-- **Assign / Request Reviewer / @mention** 为唯一触发源；`issues.labeled` 与 `ai:*` 阶段标签 **不再入队**
-- **Agent.role**（analyze/coder/review）固定映射 Runner；Issue 业务标签 `bug` 仅影响 coder 的 task_type（`fix_bug` vs `solve_issue`）
-- **WorkflowContext** 维护 stage 真相；**AgentSession** 绑定 Workspace 支持 PR 上 @coder 续作
-- **WorkflowPolicy** 三层门禁（L1/L2/L3）替代「配 Route 猜行为」
-
-迁移对照见 [archived/20260615-trigger-rules-and-workflow-improvement.md §11.2](./archived/20260615-trigger-rules-and-workflow-improvement.md#112-从-label-触发迁移到-assign)。
-
-### Runner 策略模式
-
-5 种 Runners 共享一个 `RunnerFactory`，但各自的执行逻辑差异大（AnalyzeRunner 是简单 LLM 调用，DevRunner 是多轮 agent loop + git 操作）。策略模式让：
-- 新增任务类型只需新增 Runner 实现 + 注册到 `GetRunner`
-- 各 Runner 独立测试、独立演进
-- 共享依赖（LLM Registry、Gitea Client Factory、Session Workspace）通过 Factory 注入
-
-### Task Type 如何决定？
-
-v2 中 **EventResolver** 根据 `Agent.role` + 事件上下文产出 task_type，不再使用 `Router.Match` 或 Label 分支：
-
-| role | 典型事件 | task_type |
+| 后端 | 位置 | 说明 |
 |---|---|---|
-| analyze | `issues.assigned` | `analyze_issue` |
-| analyze | @mention 评论 | `reply_comment` |
-| coder | `issues.assigned`（无 bug 标签） | `solve_issue` |
-| coder | `issues.assigned`（含 bug 标签） | `fix_bug` |
-| coder | @mention + 有 Session/PR | `solve_comment` |
-| review | `pull_request.review_requested` | `review_pr` |
+| `builtin` | 默认，已在代码里 | Matea 进程内 Loop + 沙箱。LLM 读 `llm.providers`。 |
+| `hub-opencode` | 可选，已在代码里 | 分析 / 审查 / 回复 / 写任务。Hub 自管模型；写任务走 `git_sync`。 |
+| `hub-hermes` | 可选，已在代码里 | Hermes Runs API，与 OpenCode 同一套 `git_sync` 契约。 |
+| 其它 `hub-*` 名字 | 未实现 | 未知名字必须报错，禁止静默落到 builtin。 |
 
-用户配置的是 **谁**（功能性 Agent 账号 + role + Provider），不是 **哪条 Route 规则**。
+非写任务两条轨互斥：解析到已配置的 Hub 就 `Submit`/`Poll`，否则走内置 Runner。写任务同样二选一，见下节。
 
-## 测试架构
+### 5.4 git_sync 信任模型（写任务）
 
-- **单元测试**: 各 package 内，测试单个函数/方法，无外部依赖
-- **集成测试**: `tests/integration/`，使用 `TestEnv` 提供 in-memory SQLite + mock Gitea 服务 + mock LLM Provider + 完整 HTTP 测试服务器
-- **工作流测试**: `tests/integration/workflow_test.go` — 13 项 Assign / @mention / L2 / lifecycle 端到端用例
-- 决策规则：需要 TestEnv（DB/HTTP/Mock） → 集成测试；否则 → 单元测试
+Hub 写任务的工作区传输只有 `git_sync`。契约是 Prepare → Approve → Cleanup（`WorkspaceTransport`）。
 
-## 部署
+**谁握有密钥：** Prepare 时 Matea 经 Gitea keys API 签发**任务级**读写 deploy key，放进 `GitSyncInfo` 交给 Hub。Hub 自己 clone、commit、push。Matea 不替 Hub push。admin token 不进 Hub。
 
-```bash
-# 1. 准备配置文件
-cp config.example.yaml config.yaml
-# 编辑 config.yaml，至少配置 Gitea URL、Admin Token、API Key
+`GitSyncInfo` 的约束包括：`CloneURL`、`PrivateKey`、唯一可推的 `DraftBranch`（`matea/hub-{taskID}`）、`BaseBranch`、`BaseHEAD`、续作锚点 `AnchorHEAD`（空则用 `BaseHEAD`）、`RequiredFooter`（`matea-task-id: {taskID}`）、`HubPush: true`。
 
-# 2. 构建前端（可选，go:embed 打包）
-cd web && npm install && npm run build && cd ..
+**Approve 时的四要素**（对 fetch 回来的证据，不信任 Hub 的自述）：
 
-# 3. 构建后端
-go build -o matea .
+1. **分支独占。** Hub 推送的必须是 `matea/hub-{taskID}`。Gitea deploy key 没有分支粒度，所有权靠应用层校验，并与 `hub_handles` 的 task id 对齐。
+2. **起点锚定。** 锚点（续作用 Session 的 `LastHead`，否则用 Prepare 时的 `BaseHEAD`）必须是 draft head 的祖先。base 分支自 Prepare 以来若漂移，任务失败并告警，**不自动 rebase**。
+3. **footer。** 锚点到 DraftHEAD 之间每个新 commit 都带 `matea-task-id: {taskID}`。续作只签署自己的 commit。
+4. **diff 白名单。** 变更路径对照内置拒绝规则和该后端的 `allowed/denied_paths`。违规是 `DiffPolicyViolationError`。
 
-# 4. 运行
-./matea -config config.yaml
+通过之后 Matea 开 PR，并把权威 head 写回 Session 的 `LastHead`，供下一次续作。任务到达终态就删 deploy key（删除可重试）。Executor 约每 10 分钟扫一次孤儿 key，带约 30 分钟宽限，避免误删在途任务。
 
-# 5. 在 Gitea 仓库设置中添加 Webhook：
-#    URL: http://your-server:8080/webhook/gitea
-#    密钥: 与 config.yaml 中的 webhook_secret 一致
-#    触发事件: Issues, Pull Requests, Issue Comments
-# 6. 在 Gateway 创建 Agent（设置 role），将 Agent 账号加为仓库协作者
-# 7. 在 Issue 上 Assign analyze/coder Agent，或在 PR 上 Request Reviewer
-```
+健康检查失败在 Prepare 之前就让任务失败。配置里过时的 `allow_fallback_builtin` **不被 git_sync 接受**：静默改走 builtin，会从「Hub 用任务密钥推草稿」变成「Matea 用 Agent token 代 push」。
 
-首次启动自动：
-1. 创建 SQLite 数据库并执行迁移（含 `workflow_contexts`、`agent_sessions`；`DROP TABLE routes`）
-2. 创建默认 admin 用户
-3. 从 `system_config` 表加载配置覆盖
-4. 从 DB 加载 pending 任务到队列
-5. 启动 Scanner + Workers + SessionLifecycle 清理循环
+builtin 写任务仍由 Matea 在沙箱里 clone / commit / push / 开 PR，使用 Agent 自己的托管凭据。这是默认路径。选了 Hub 就不能在失败时悄悄换成这条路径。
 
-## 项目文件清单
+### 5.5 出站通知
 
-```
-main.go                              # 入口：HTTP 服务、组件组装、优雅关闭
-internal/
-├── ingress/                         # 入站层
-│   └── gitea/                       #   Gitea Webhook 接收
-│       ├── handler.go               #     HTTP Handler（验签/去重/解析/回调）
-│       ├── parser.go                #     事件类型定义 + JSON 解析
-│       ├── signature.go             #     HMAC-SHA256 签名验证
-│       ├── dedup.go                 #     delivery_id 去重
-│       └── intent.go                #     统一 Intent（入站层输出契约）
-├── dispatcher/                      # 调度核心
-│   ├── dispatcher.go                #   v2 流水线（Resolver→Gate→Session→Queue）
-│   ├── queue.go                     #   持久化任务队列（chan+SQLite）
-│   ├── executor.go                  #   并发执行器（worker+重试+写回+OnComplete）
-│   └── template.go                  #   模板渲染引擎
-├── workflow/                        # v2 工作流引擎
-│   ├── resolver.go                  #   Event Resolver（Assign/PR/@mention/lifecycle）
-│   ├── context.go                   #   WorkflowContext 状态机
-│   ├── gate_l1.go                   #   L1 结构性门禁
-│   ├── policy.go                    #   L2/L3 WorkflowPolicy
-│   ├── session.go                   #   SessionService
-│   └── lifecycle.go                 #   TTL 清理 + 磁盘 LRU
-├── agents/                          # Runner 策略层
-│   ├── runners.go                   #   Runner 接口 + 5 种实现 + Factory
-│   ├── manager.go                   #   Agent 生命周期（Gitea 账号创建）
-│   ├── registry.go                  #   Agent 内存注册表（快速查找）
-│   ├── interaction.go              #    @Mention 检测
-│   └── prompt.go                    #   Prompt 管理器（DB→Agent→Config→内置）
-├── agent/                           # Agent Loop
-│   ├── loop.go                      #   多轮工具调用循环
-│   ├── tools.go                     #   Tool 注册 + 默认工具集（9 个工具）
-│   └── context.go                   #   代码上下文加载
-├── llm/                             # LLM 抽象层
-│   ├── provider.go                  #   Provider 接口 + 类型定义
-│   ├── registry.go                  #   Provider 注册表（含 Reload 热重载）
-│   ├── openai.go                    #   OpenAI 兼容 API 客户端
-│   └── anthropic.go                 #   Claude API 客户端
-├── sandbox/                         # 工作区沙箱
-│   ├── sandbox.go                   #   目录隔离 + 命令白名单 + 文件操作
-│   ├── git.go                       #   Git 操作封装
-│   └── audit.go                     #   命令审计日志
-├── gitea/                           # Gitea API 客户端
-│   ├── client.go                    #   HTTP 客户端（do 方法）
-│   ├── issue.go                     #   Issue 操作
-│   ├── pr.go                        #   PR 操作
-│   ├── repo.go                      #   仓库操作
-│   ├── admin.go                     #   管理员操作（创建/删除用户）
-│   └── types.go                     #   共享类型
-├── store/                           # 数据持久层
-│   ├── sqlite.go                    #   SQLite 连接 + 迁移
-│   ├── agent.go                     #   Agent CRUD（含 role）
-│   ├── workflow.go                  #   WorkflowContext CRUD
-│   ├── session.go                   #   AgentSession CRUD
-│   ├── task.go                      #   Task CRUD + 筛选 + 分页
-│   ├── prompt.go                    #   Prompt 版本管理
-│   ├── user.go                      #   用户 CRUD
-│   ├── system_config.go             #   运行时配置覆盖
-│   └── log.go                       #   操作日志
-├── api/                             # 管理 REST API
-│   ├── router.go                    #   路由注册 + handler 实现
-│   ├── auth.go                      #   Bearer Token 中间件
-│   ├── auth_handler.go              #   JWT 登录接口
-│   ├── config.go                    #   系统配置 API（含 key 校验）
-│   └── prompt_templates.go          #   Prompt 模板 API
-├── config/                          # 配置系统
-│   ├── schema.go                    #   配置结构体定义
-│   ├── config.go                    #   YAML 加载 + 环境变量展开 + 默认值
-│   └── manager.go                   #   配置管理器（文件 + DB 覆盖 + 热更新）
-└── auth/                            # 认证
-    ├── jwt.go                       #   JWT 创建/验证
-    └── password.go                  #   密码哈希（bcrypt）
+`deliver` 是可选 HTTP 回调，不是 IM。Hub 若在结果里要求投递而没有配置 `deliverClient`，记为配置错误。builtin 未配置 `webhook_url` 时直接跳过。单次任务至多投递一次。
 
-web/src/                             # Vue 3 前端
-├── App.vue, main.js                  # 入口
-├── views/                            # 页面组件
-│   ├── Dashboard.vue                 #   仪表盘 + 新用户引导
-│   ├── Agents.vue                    #   Agent 列表 + 创建/编辑（role）
-│   ├── AgentDetail.vue               #   Agent 详情 + 弃用提示 + Prompt 版本
-│   ├── Tasks.vue                     #   任务列表（服务端分页+筛选）
-│   ├── SystemConfig.vue              #   系统配置（Gitea/LLM/调度/Agent 参数/工作流策略/调试/Deliver/入站 Webhook/Hub 后端/Prompt 模板/备份与恢复）
-│   ├── HealthStatus.vue              #   健康面板组件（Dashboard/SystemConfig 集成）
-│   ├── SetupWizard.vue               #   首启配置向导（/setup）
-│   ├── Users.vue                     #   用户管理
-│   └── Login.vue                     #   登录
-├── components/                       # 共享组件
-│   ├── Layout.vue                    #   布局框架 + 导航菜单
-│   └── TemplateHelp.vue              #   模板变量说明弹窗
-└── router/                           # 路由
-    └── index.js
-```
+## 6. 记忆与文档真相
 
-## Phase 2 — HubBackend 双轨架构
-
-Phase 2 引入「可插拔脑」抽象 `HubBackend`，使任务可选择走 **hub 后端**（远程异步执行 + 重启恢复）或 **内置内部 loop**（同步本地执行）。这构成了 Matea 的核心「双轨」执行模型，贯穿执行、写任务与出站通知三处。
-
-### HubBackend 抽象与持久化
-
-`HubBackend` 定义异步契约：
-
-```go
-type HubBackend interface {
-    Submit(ctx, *SubmitRequest) (*Handle, error)
-    Poll(ctx, *Handle) (*BackendResult, error)
-    Cancel(ctx, *Handle) error
-}
-```
-
-- `Handle` 持久化于 SQLite `hub_handles` 表（`SaveHubHandle` / `GetHubHandle` / `UpdateHubHandleStatus`）
-- 任务启动时 `SaveHubHandle(Running)`；终态（`done` / `failed` / `canceled`）由 `markHubHandleTerminal` 落库
-- 重启时 `ReattachHubHandles` 重接仍存活的远程 run；未持久化 Handle 的孤儿 run 由 `FailOrphanedRunningTasksExceptHub` 兜底标记 `failed`
-- `IdempotencyKey` 去重，避免重复提交
-
-已实现后端：
-
-| 后端 | 用途 | 协议 |
-|------|------|------|
-| `hub-hermes` | 分析 / 审查 / 回复三类 + 写任务（B1 已落地，与 hub-opencode 同一 git_sync 契约） | Hermes Runs API：`POST /v1/runs` + `GET /v1/runs/{id}` 轮询 |
-| `hub-opencode` | 分析 / 审查 / 回复三类（D7 三刀）+ 写任务 | OpenCode 协议 |
-
-### 双轨一：非写任务（analyze / review / interaction）
+记忆分四层。共享事实放在 Matea 里，人能读、能改。个人跨端记忆留在进程外。业务智能体不并发改写项目记忆。
 
 ```mermaid
-flowchart TD
-    T[Task] --> R{ResolveHubExecution /<br/>ResolveHubOpenCode 命中?}
-    R -->|是| H[runViaHub:<br/>HubBackend Submit/Poll<br/>+ Handle 持久化 + 重启重接]
-    R -->|否| B[内置内部 loop:<br/>AnalyzeRunner / ReviewRunner /<br/>InteractionRunner 同步执行, 无 Handle]
+flowchart TB
+    L1[L1_Working]
+    L2[L2_MissionDocument]
+    L3[L3_ProjectMemory]
+    L4[L4_Personal]
+
+    L1 -->|"节点产出写入活文档"| L2
+    L2 -->|"后台整理员蒸馏"| L3
+    L3 -->|"只读检索注入"| L1
+    L4 -.->|"进程外，按需只读"| L1
 ```
 
-- **Hub 路径**：`runner_analyze.go` / `runner_review.go` / `runner_interaction.go` 的 `ResolveHubExecution` 分支构建 `TaskContext` 并调用 `runViaHub`
-- **内置路径**：默认；直接返回 `*Result`
-- 两路径互斥：同一任务至多走一条
+| 层 | 是什么 | 标记 |
+|---|---|---|
+| L1 工作记忆 | 一次节点或 Session 里的对话、工具输出、草稿工作区。节点或会话结束后归档，不直接晋升为项目事实。 | 载体 **已在代码里**（Session、任务对话、沙箱）。「L1」这个名字是目标分层。 |
+| L2 Mission 文档 | 同一次 Mission 内跨节点共享的 PRD、架构、契约、报告。版本化，人可改。 | **本分支已落地但未发布**（`mission_documents`）。 |
+| L3 Project 共享记忆 | 跨 Mission 的项目 Wiki。分区 `core` / `procedural` / `episodic` / `artifacts`。正文是 Markdown。 | 表、FTS5、替代链、整理员 **本分支已落地但未发布**。按代码锚点做周期 lint **已拍板尚未实现**。 |
+| L4 个人跨端记忆 | 例如 omem：个人在 Cursor / Claude Code 等客户端之间的私有记忆。 | **边界，不在 Matea 进程内。** 不做成 Matea 的表。以后可以只读引用，不把项目机密写进个人库。 |
 
-### 双轨二：写任务（solve_issue / fix_bug）
+L3 的四块分区：
 
-写任务有独立的双轨。**Phase 2 评审（Problem B / E-2 修复）后，两条轨道均已具备 Handle 持久化与重启恢复**：
+| 分区 | 内容 | 演化 |
+|---|---|---|
+| `core` | 架构事实、多仓契约、术语、决策 | 不靠时间衰减。变更用替代链，不物理删除。 |
+| `procedural` | 构建、测试、环境、审查红线 | 长期有效，按角色注入摘要。 |
+| `episodic` | 需求变更、功能摘要、历史 Mission 结论 | 带时间线，检索看现行版本。 |
+| `artifacts` | 产物的元数据：版本、路径、验收状态 | 大文件本体在文件存储；这一层只存索引。对象存储是云托管以后的事，自部署用本地路径。 |
 
-| 轨道 | 入口 | 执行后端 | Handle 持久化 |
-|------|------|----------|---------------|
-| `builtin`（默认） | `ResolveCodingBackend` → `CodingBackend.Run` | 内置 `AgentLoop` + 沙箱工具 | 经 `runViaHub` 兼容层落库（E-2） |
-| `hub-opencode` / `hub-hermes`（git_sync） | `resolveGitSyncWriteHub` → `runViaHub` 写通道 | Hub 持任务级 deploy key 自 clone/commit/push 草稿分支 `matea/hub-{taskID}`；Matea fetch + 四要素校验（分支独占/起点锚定/footer/diff 白名单）后开 PR 并回收 key | `SaveHubHandle(Running)` → `done`/`failed` |
+检索 **本分支** 使用 SQLite FTS5。中文用二元组 token 补 `unicode61`，不引入独立向量库。`stale` 默认不进结果；显式包含时降权。字段上已有 `valid_from` / `valid_to` / `superseded_by`、`confidence`、`pinned`、`source_refs`。
 
-- **幂等 / 重启重接**：DB 中已存在非终结态 Handle 时，`runWriteTask` 经 `hb.Poll` 重接仍存活的 sidecar session 恢复 summary，绝不建第二个 session（杜绝「重复入队触发重复 sidecar session」）
-- **不可恢复**：session 工作区丢失（非 session 工作区重入会重新 clone）时标 `failed`，防空 PR
-- Health 探活在 Prepare **之前**；git_sync 下健康探针失败即任务 `failed`——`allow_fallback_builtin` 字段已废弃且 git_sync 路径**故意不 honor** 它：静默回退 builtin 会把 hub-push 信任模型（任务级 deploy key）替换为 Matea 用 Agent 自有 token 代 push，属于权限放大，绝不允许静默发生（`runner_write.go` 明确注释）
+写入规则：
 
-写任务走 git_sync 后不再有本地工作区绑定（Hub 用 deploy key 自 clone，`X-Opencode-Directory` 头被省略）；OpenCode 的 `?directory=` + `X-Opencode-Directory` Session 绑定机制（`opencode_http.go` `createSession`，仅 `WorkDir` 非空时发送）现仅剩非写只读任务使用（[archived/20260715-opencode-a0-notes.md](archived/20260715-opencode-a0-notes.md)）。运维步骤见 [DEPLOYMENT.md](DEPLOYMENT.md#opencode-sidecar可选-path-a)。
+- 业务 Agent 只有 `project_memory_search`、`project_memory_read`、`project_memory_history`。
+- Mission 里程碑由后台整理员（`MemoryConsolidator`）产出 ADD / SUPERSEDE / MERGE 提案。自动入库置信度封顶 0.80；人确认后到 0.90。`pinned` 条目拒绝自动覆盖。
+- 专家团并行期间即使将来存在，也只写 L2，不直接改 L3。
 
-### git_sync 工作区传输信任模型（hub 写任务）
+长文档不整篇塞进每一次 LLM 调用：注入摘要，正文由只读工具按需取。这是本分支分析 Runner 的方向；摘录仍有长度上限，完整的预算器还不是独立子系统。
 
-hub 写任务统一走 `workspace_transport: git_sync`（唯一合法值），核心是 **WorkspaceTransport** 接口（`internal/agents/workspace_transport.go`）的三段式契约：
+单仓时代的 `memories` 表（按 repo + issue 的扁平 KV，如 `analysis_summary`）**已在代码里**，继续服务旧的单 Issue 记忆。它不是 L3。
 
-```go
-type WorkspaceTransport interface {
-    Name() string
-    Prepare(ctx, task, owner, repo, baseBranch) (*GitSyncInfo, *IssuedDeployKey, error)
-    Approve(ctx, task, agent, owner, repo, info, result, agentResult) (*Result, error)
-    Cleanup(ctx, owner, repo, key) error
-}
-```
+## 7. 部署与开源 / 托管边界
 
-- **信任模型**：凭据由 **Hub 持有并使用**。Matea 在 Prepare 时签发任务级读写 deploy key，随 `GitSyncInfo` 交给 Hub；Hub 自 clone/commit/push 草稿分支 `matea/hub-{taskID}`。Matea 绝不替 Hub push，admin token 也绝不交给 Hub——Approve 只负责 fetch、校验、开 PR（审批）。
-- **GitSyncInfo 契约**（Submit 时内嵌于 `TaskContext.GitSync`）：`CloneURL` / `PrivateKey`（OpenSSH PEM）/ `DraftBranch`（唯一可推分支）/ `BaseBranch` / `BaseHEAD`（Prepare 时锚点）/ `AnchorHEAD`（续作锚点，空则取 BaseHEAD）/ `CommitAuthor` / `RequiredFooter`（`matea-task-id: {taskID}`）/ `HubPush: true`。
-- **任务级 deploy key 生命周期**：Prepare 签发（`DeployKeyIssuer`，Gitea keys API）→ 任务到达任意终态即回收（`cleanupGitSyncKey`，删除幂等可重试）→ Executor 每 **10 分钟** 跑一次 `SweepOrphanedDeployKeys` 兜底，回收 Handle 已终结或崩溃窗口内遗留的孤儿 key（30 分钟 grace 保护在途任务）。
-- **四要素校验**（`validateGitSyncDraft`，Approve 时对 fetch 回来的证据执行）：
-  1. **分支独占**——Hub 上报并推送的恰是 `matea/hub-{taskID}`（所有权另由 `hub_handles` 按 task id 锚定；Gitea deploy key 无分支粒度，靠应用层校验兜底）；
-  2. **起点锚定**——锚点（续作时为 session `LastHead`，否则为 Prepare 时 `BaseHEAD`）必须是 draft head 的祖先；且 base 分支自 Prepare 以来**未漂移**——漂移即 fail + 告警，**不自动 rebase**；
-  3. **footer**——锚点..DraftHEAD 区间内每个新 commit 都必须携带 `matea-task-id: {taskID}`（续作只签署自己的 commit）；
-  4. **diff 白名单**（B3）——变更路径对内置 deny 默认值 + 后端 `allowed/denied_paths` 校验，违规返回 `DiffPolicyViolationError`。
-- **Session 续作锚定 LastHead**：写任务成功 push 后把分支 head SHA 记入 session `LastHead`；下一任务 Prepare 时以它作为 `AnchorHEAD` 让 Hub 从续作点开新草稿分支，Approve 后 LastHead 归一化为 fetch 到的权威 head。
-- 权威细节见 [HUB-BACKENDS.md](HUB-BACKENDS.md)。
+### 7.1 自部署（已在代码里）
 
-### 双轨三：deliver 出站通知
+面向愿意自己跑进程的个人和小团队：
 
-`deliver` 模块（2.3.3）为出站事件扇出（`webhook_url`）。两条执行轨的投递触发点不同，但语义一致——单次任务至多一次投递：
+- Go 静态二进制（`CGO_ENABLED=0`；SQLite 用纯 Go 的 `modernc.org/sqlite`）。
+- 数据库 SQLite WAL，单写者。
+- 管理面静态资源嵌进二进制。不配 Redis、不配 Reverb、不配独立向量库就能跑 builtin。
+- 配置：`config.yaml`（支持 `${VAR}`）＜ 数据库 `system_config` 覆盖 ＜ 代码默认值。无配置文件时首次启动写最小 bootstrap。
+- 密钥不进仓库。Webhook 必须验签。生产必须改默认管理员密码和 `auth.jwt_secret`。
 
-| 轨道 | 触发点 | 实现 | 未配置 `deliverClient` 时行为 |
-|------|--------|------|-------------------------------|
-| hub | `mapHubResult` → `emitDeliver(backend, req)` | hub 后端显式请求投递（决定 Event/Channel） | WARN（配置错误：订阅者缺失） |
-| builtin | 各 Runner 返回 `*Result` 后 → `emitBuiltinDeliver(task, res)` | 从 task + Result 合成 `task_completed` 事件 | 静默 no-op（可选增强，非必需） |
+Hub 是可选的额外进程，不是自部署的必选项。
 
-- hub 路径：后端返回的 `DeliverRequest` 决定投递内容，缺 `deliverClient` 视为配置错误
-- builtin 路径：可选 IM 通知（与 `config.full-example.yaml` 注释一致），未配置 `webhook_url` 时安静跳过
-- `deliver.*` 段已加入 `internal/config/keys.go` 热更新白名单（D 修复）：`deliver.webhook_url` / `deliver.timeout` / `deliver.max_retries` 支持运行时变更
+### 7.2 云端托管（已拍板尚未实现）
 
-> **双轨状态小结**：Phase 2 三处双轨均已落地且测试通过。HubBackend 抽象（D1/D2/D9）、Hermes 读/回复三类 + 跨任务记忆（2.1）、OpenCode 三刀（2.2）、deliver 出站（2.3.3）构成可用产品主体；写任务双轨的 Handle 持久化（E-2）、deliver builtin 触发（S1）、deliver 热更新白名单（D）为合入前置修复。Harness / ToolBox 仍为阶段性悬空基础设施（见评审报告），暂未接入 Runner。
+云托管是以后的产品形态，不是另一套领域模型。租户、配额、对象存储上的附件、控制面都还没有。文档和代码里出现的 `artifact_path`、本地 `data/` 目录，都是单机存储，不是多租户对象存储。
+
+开源定位不变：小团队和个人可以完整自部署。托管只是同一套 Project / Team / Mission 的运营方式，不把单二进制路径拆掉。
+
+### 7.3 Laravel Go 与前端底座
+
+**已拍板：P1 不换底座。** P1 在现有标准库 `net/http` + SQLite 上把研发流跑稳。换底座是 P1 稳定之后的独立决策，不是本分支的任务。
+
+[Laravel Go](https://go.laravel.com) 当前是 0.x，要求 **Go 1.27+**。本仓库 `go.mod` 为 **Go 1.26.3**，依赖里没有 Laravel Go。它的 Durable Workflow 适合「人几天后才来审批」这种挂起，和 Mission 的 `waiting_approval` 同形。Broadcasting 依赖外部 Reverb；若把它变成必选，就破坏第 7.1 节的零外部依赖。所以即使将来采用，自部署也必须能关掉 Broadcasting，继续单进程 + SQLite。
+
+前端：现有 Vue 3 + Element Plus 只是管理面。后期交互用 Laravel Go 推荐的 Inertia 重构即可，不必把今天的路由表写成领域 API 的形状。Webhook、程序化调用仍保留普通 HTTP。
+
+内核约束（现在就要遵守，换底座时也不放宽）：
+
+- `internal/agent`、`internal/agents`、`internal/sandbox`、`internal/llm`、`internal/vcs` 不 import 任何 Web 框架。
+- 上述包在 `internal/` 中，外部 module 无法引用。Laravel 外壳若出现，应作为本 module 的适配层调用它们，而不是把内核耦进框架类型。
+
+## 8. 进化顺序
+
+按「先让研发流在现有底座上跑稳」排序。
+
+**已在代码里（已交付的执行内核）**
+
+- 单仓 Assign 三件套：Resolver、WorkflowContext、Session、L1/L2/L3。
+- builtin Agent Loop、沙箱、OpenAI 兼容 LLM。
+- 可选 `hub-opencode` / `hub-hermes`，以及 `git_sync` 四要素；Matea 开 PR。
+- 单二进制 + SQLite 自部署。
+
+**本分支已落地但未发布（P0/P1 的代码切片，尚未发布）**
+
+- `VCSProvider` 接口与 Gitea 适配器；Project（0..N 仓）。
+- Mission、版本化文档、WorkItem、`team_snapshot`。
+- 三段式研发流预设：只读分析 → 人工门禁 → 分仓各开一条写任务。
+- `OutputSink`：`mission_doc` 与 `vcs`。
+- 项目记忆表、FTS5、置信度与置顶保护、后台整理提案；分析任务上的只读记忆工具。
+
+**已拍板尚未实现**
+
+- 智能体公开/私有，以及六类内置经典智能体。
+- 用能力族替换 `analyze|coder|review`；Team 节点只选智能体；节点 key 自动生成；业务分类只留「默认」加用户自定义统计项。
+- Gitea 账号从智能体定义中移出，只保留为单仓直连的可选绑定。
+- Mission 状态不变量的强制（拒绝重复启动、拒绝迟到结果回写 `completed`、显式重置）。
+- GitHub / Gitee / GitLab 适配器。
+- 按 `source_refs` 周期把过期记忆标 `stale` 的 lint。
+- 专家团节点的真正执行（今天只有 `swarm_group` 常量）。
+- Laravel Go 换底座，以及用 Inertia 重构管理面。排在 P1 研发流稳定之后，单独决策。
+- 云托管的多租户和对象存储。
+
+P1 的完成标准是：在现有标准库上，一条跨仓 Mission 能从文档走到分仓 PR，并且写任务仍遵守第 5.4 节。达到这个标准之前不启动换底座。
+
+## 9. 与代码包的对照
+
+`github.com/jeeinn/matea` 是单一 module。下表的「新增」都还在 `feat/mission-workbench` 上演进，没有单独发布。
+
+| 包 | 标记 | 职责 |
+|---|---|---|
+| `internal/ingress/gitea` | 已在代码里 | Gitea Webhook：验签、去重、解析、`Intent`。立刻返回 200，异步交给 Dispatcher。 |
+| `internal/workflow` | 已在代码里 | 单仓 EventResolver、阶段机、L1/L2/L3、Session、TTL 与磁盘回收。 |
+| `internal/dispatcher` | 已在代码里，Mission 部分为本分支 | 队列、Executor、写回。本分支增加 Mission 流水线、`OutputSink`、`MissionDocSink`、记忆整理入口。 |
+| `internal/agents` | 已在代码里，分析 Runner 为本分支 | Runner、Agent 注册表、Hub、`git_sync`。本分支增加 `MissionAnalyzeRunner`。 |
+| `internal/agent` | 已在代码里 | Tool-Use 循环与工具注册。项目记忆三个只读工具是本分支加上的，接口不依赖 Web 框架。 |
+| `internal/sandbox` | 已在代码里 | 目录沙箱、Git 封装、审计。 |
+| `internal/llm` | 已在代码里 | Provider 注册表、OpenAI 兼容客户端、Anthropic 对话客户端、限流。 |
+| `internal/gitea` | 已在代码里 | Gitea HTTP API（Issue、PR、仓库、管理员、deploy key）。内核和 VCS 适配器都还调用它。 |
+| `internal/vcs` | 本分支新增，仍在演进 | `Provider` 最小契约（仓库只读、PR、评论、deploy key）。已实现 Gitea。`github` / `gitee` / `gitlab` 只是常量。 |
+| `internal/store` | 已在代码里，工作台表为本分支 | SQLite 迁移与 CRUD。本分支增加 projects、teams、missions、documents、work items、project_memories、整理提案。 |
+| `internal/mcp` | 已在代码里 | MCP 客户端与注册。 |
+| `internal/api`、`internal/auth`、`internal/config` | 已在代码里，工作台 handler 为本分支 | 管理 HTTP、JWT、YAML 与热更新。这里是管理面，不是领域真相。 |
+| `web/` | 当前管理面 | Vue 3 工作台。可以整体换成 Inertia，而不改内核包。 |
+
+测试仍按这个边界拆：需要内存 SQLite、HTTP 和 Mock 的放 `tests/integration/`；其余放对应包的 `*_test.go`。Mission 流水线的包内测试在 `internal/dispatcher` 与 `internal/store`，它们覆盖的是本分支行为，不是已发布契约。
